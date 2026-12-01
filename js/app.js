@@ -186,6 +186,9 @@
       this.wireCapOverlay();
       this.applySetting('wheelMode', State.settings.wheelMode);
       this.applySetting('animOn', State.settings.animOn);
+      this.applySetting('infoAuto', State.settings.infoAuto);
+      this.applySetting('stripAuto', State.settings.stripAuto);
+      this.applySetting('slideshowMs', State.settings.slideshowMs);
       // 桌面集成（托盘 / 关闭行为 / 全局快捷键）：与真实系统状态对齐。
       // 传 quiet=true —— 这是启动对齐而非用户操作，失败时只回滚开关、不弹紧急播报。
       this.applySetting('trayOn', State.settings.trayOn, true);
@@ -225,16 +228,25 @@
         /* --- 外观 --- */
         case 'theme': {
           b.dataset.theme = val;
-          if (this._themeMQ) { try { this._themeMQ.onchange = null; } catch (e) { /* 忽略 */ } this._themeMQ = null; }
+          if (this._themeMQ) {
+            if (this._themeMQHandler) {
+              try { this._themeMQ.removeEventListener('change', this._themeMQHandler); } catch (e) { /* 忽略 */ }
+            }
+            try { this._themeMQ.onchange = null; } catch (e) { /* 忽略 */ }
+            this._themeMQ = null;
+            this._themeMQHandler = null;
+          }
           if (val === 'auto' && global.matchMedia) {
-            this._themeMQ = global.matchMedia('(prefers-color-scheme: dark)');
+            const mq = global.matchMedia('(prefers-color-scheme: dark)');
             const on = () => {
-              b.dataset.theme = this._themeMQ.matches ? 'dark' : 'light';
+              b.dataset.theme = mq.matches ? 'dark' : 'light';
               // 系统跟着切的时候，自定义强调色要按**新模式**重算一遍：
               // 同一支黄，浅色下要压暗当文字、深色下要提亮当图标，不能沿用旧的一套。
               this.applyAccent();
             };
-            try { this._themeMQ.addEventListener('change', on); } catch (e) { this._themeMQ.onchange = on; }
+            this._themeMQ = mq;
+            this._themeMQHandler = on;
+            try { mq.addEventListener('change', on); } catch (e) { mq.onchange = on; }
             on();
           }
           this.applyAccent();
@@ -265,6 +277,15 @@
           break;
         case 'sidebarOpen':
           this.applySidebarUI(val);
+          break;
+        case 'sortKey':
+        case 'sortDir':
+          this.syncSortUI();
+          if (State.items.length) this.applyView(true);
+          break;
+        case 'pageSize':
+          if (this.el.pageSizeSel) this.el.pageSizeSel.value = String(val);
+          if (State.items.length) this.applyView(true);
           break;
 
         /* --- 浏览与查看 --- */
@@ -992,6 +1013,7 @@
     },
 
     syncSortUI() {
+      if (this.el.sortKey) this.el.sortKey.value = State.settings.sortKey;
       const desc = State.settings.sortDir === -1;
       this.el.sortDir.classList.toggle('desc', desc);
       this.el.sortDir.setAttribute('aria-label', desc ? '切换为升序' : '切换为降序');
@@ -1182,9 +1204,11 @@
      */
     async _bakeRotation(meta, rot) {
       const MAX_PX = 50e6;          // 5000 万像素上限（约 8K×6K），再大不做烘焙
+      let revokeUrl = null;
       try {
         const src = this._exportSrc(meta);
         if (!src) return null;
+        if (meta && meta.file && !meta.path && src.indexOf('blob:') === 0) revokeUrl = src;
         const bmp = await this._loadBitmap(src);
         const iw = bmp.width, ih = bmp.height;
         if (!(iw > 0) || !(ih > 0) || iw * ih > MAX_PX) { if (bmp.close) bmp.close(); return null; }
@@ -1206,6 +1230,9 @@
         const i = url.indexOf(',');
         return i > 0 ? { b64: url.slice(i + 1), ext: ext } : null;
       } catch (e) { return null; }
+      finally {
+        if (revokeUrl) { try { global.URL.revokeObjectURL(revokeUrl); } catch (e) { /* 忽略 */ } }
+      }
     },
 
     /** 把 name 的扩展名换成实际编码格式（`日落.webp` + png → `日落.png`） */
@@ -1502,12 +1529,20 @@
         this.trash = (this.trash || []).filter((x) => x !== rec && x.id !== rec.id);
         this.renderTrash();
         if (back === 'ok') {
-          if (!this.el.emptyView.hidden) this.showGallery();
-          else { this.renderSources(); this.applyView(false); }
+          if (global.Trash && global.Trash.isOpen()) {
+            global.Trash.setData(this.trash);
+          } else if (!this.el.emptyView.hidden) {
+            this.showGallery();
+          } else {
+            this.renderSources();
+            this.applyView(false);
+          }
           this.toast('已还原：' + (rec.name || meta.name));
         } else if (back === 'dup') {
+          if (global.Trash && global.Trash.isOpen()) global.Trash.setData(this.trash);
           this.toast('文件已还原到原位置');
         } else {
+          if (global.Trash && global.Trash.isOpen()) global.Trash.setData(this.trash);
           this.toast('文件已还原到原位置（重新打开该文件夹即可看到）');
         }
         return true;

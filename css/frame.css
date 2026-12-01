@@ -46,6 +46,13 @@ body[data-frame="1"] .sel-bar { display: none !important; }
   transform-origin: center center;
   -webkit-user-drag: none;
 }
+.fr-img.fr-qrot {
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  width: 100vh;
+  height: 100vw;
+}
 .fr-img.fr-on { opacity: 1; }
 
 /* ---------- 顶部提示（只在进入时出现几秒） ---------- */

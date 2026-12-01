@@ -418,22 +418,77 @@
       if (n < 12) return false;
       // GIF87a / GIF89a
       if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return true;
-      // PNG：找 acTL
+      // PNG：按块长度跳转查找 acTL；遇到 IDAT 即为静态 PNG
       if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
-        for (let i = 8; i + 8 <= n; i++) {
-          // 块长度(4) + 类型(4)；遇到 IDAT 还没见到 acTL 就是静态
+        let i = 8;
+        while (i + 8 <= n) {
+          const len = ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0;
           if (b[i + 4] === 0x49 && b[i + 5] === 0x44 && b[i + 6] === 0x41 && b[i + 7] === 0x54) return false;
           if (b[i + 4] === 0x61 && b[i + 5] === 0x63 && b[i + 6] === 0x54 && b[i + 7] === 0x4C) return true;
+          const next = i + 12 + len;
+          if (next <= i || next > n) break;
+          i = next;
         }
         return false;
       }
-      // WebP：RIFF....WEBP，找 ANIM 块
+      // WebP：RIFF....WEBP，先看首块（VP8/VP8L 直接判静态，VP8X 看动画标志位），再按块跳转找 ANIM
       if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
           b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
-        for (let i = 12; i + 4 <= n; i++) {
+        if (n >= 16) {
+          const t0 = b[12], t1 = b[13], t2 = b[14], t3 = b[15];
+          if (t0 === 0x41 && t1 === 0x4E && t2 === 0x49 && t3 === 0x4D) return true;
+          if (t0 === 0x56 && t1 === 0x50 && t2 === 0x38 && (t3 === 0x20 || t3 === 0x4C)) return false;
+          if (t0 === 0x56 && t1 === 0x50 && t2 === 0x38 && t3 === 0x58 && n >= 21) {
+            return (b[20] & 0x02) !== 0;
+          }
+        }
+        let i = 12;
+        while (i + 8 <= n) {
+          const len = (b[i + 4] | (b[i + 5] << 8) | (b[i + 6] << 16) | (b[i + 7] << 24)) >>> 0;
           if (b[i] === 0x41 && b[i + 1] === 0x4E && b[i + 2] === 0x49 && b[i + 3] === 0x4D) return true;
+          const step = 8 + len + (len & 1);
+          if (step <= 8 || i + step > n) break;
+          i += step;
         }
         return false;
+      }
+      return false;
+    } catch (e) { return false; }
+  };
+
+  /** 探测图片字节头是否确定不含透明通道（用于屏幕代理安全切到高速 JPEG 编码）。
+   *  仅对明确无 Alpha 的格式返回 true，不确定/读不全一律保守返回 false。 */
+  U.hasNoAlpha = (input) => {
+    try {
+      let b;
+      if (input instanceof Uint8Array) b = input;
+      else if (typeof ArrayBuffer !== 'undefined' && input instanceof ArrayBuffer) b = new Uint8Array(input);
+      else if (input && input.buffer) b = new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength);
+      else return false;
+      const n = b.length;
+      if (n < 2) return false;
+      if (b[0] === 0xFF && b[1] === 0xD8) return true; // JPEG 无透明通道
+      if (n < 12) return false;
+      if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
+        if (n < 26) return false;
+        const ct = b[25]; // PNG IHDR colorType: 0 灰度 / 2 RGB 无独立 alpha，需确认 IDAT 前无 tRNS
+        if (ct !== 0 && ct !== 2) return false;
+        let i = 8;
+        while (i + 8 <= n) {
+          const len = ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0;
+          if (b[i + 4] === 0x74 && b[i + 5] === 0x52 && b[i + 6] === 0x4E && b[i + 7] === 0x53) return false;
+          if (b[i + 4] === 0x49 && b[i + 5] === 0x44 && b[i + 6] === 0x41 && b[i + 7] === 0x54) return true;
+          const next = i + 12 + len;
+          if (next <= i || next > n) break;
+          i = next;
+        }
+        return false;
+      }
+      if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+          b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50 && n >= 16) {
+        const t0 = b[12], t1 = b[13], t2 = b[14], t3 = b[15];
+        if (t0 === 0x56 && t1 === 0x50 && t2 === 0x38 && t3 === 0x20) return true;  // VP8 有损（无 alpha）
+        if (t0 === 0x56 && t1 === 0x50 && t2 === 0x38 && t3 === 0x58 && n >= 21) return (b[20] & 0x10) === 0;
       }
       return false;
     } catch (e) { return false; }

@@ -119,6 +119,9 @@ body.lb-open .lightbox { animation: lb-fade .22s var(--ease, cubic-bezier(.25,.1
      transform 被看见（24MP 的图按 6000×4000 铺在舞台左上角，然后跳到居中）。
      实测：原写法首帧 dx=+2278 dy=+1630 w=6000，改后首帧即 dx=0 dy=0 w=885。 */
   image-orientation: from-image;
+}
+.lb-stage.grabbing .lb-img,
+.lb-img.anim {
   will-change: transform;
 }
 .lb-img.ld { opacity: 1; }

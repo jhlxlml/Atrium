@@ -338,12 +338,28 @@ async function testKBigScreenShare() {
   };
   const rec = await T.screenURL(smallMeta, 1200);
   A.ok('K1 小图 screenURL 生成 full 记录', !!rec && rec.full === true);
-  A.eq('K2 bigURL(meta, true) 复用 screens full 缓存且不新建 URL', T.bigURL(smallMeta, true), rec.url);
-  A.eq('K2 未重复创建多余 URL', ledger.createdCount, 1);
+  const rawBig = T.bigURL(smallMeta);
+  A.ok('K1b bigURL(meta) 生成独立 URL', !!rawBig && rawBig !== rec.url);
+  A.eq('K2 bigURL(meta, true) 优先复用 screens full 缓存且不新建 URL', T.bigURL(smallMeta, true), rec.url);
+  A.eq('K2 未重复创建多余 URL', ledger.createdCount, 2);
 
   T.preloadScreen(smallMeta, 1200, true);
   await H.tick(50);
   A.eq('K3 preloadScreen 命中 isWarm 为 false 无 Image 桩时安全不崩', T.isWarm(rec.url), false);
+
+  let finishDecode = null;
+  globalThis.Image = class FakeImage {
+    set src(v) { this._src = v; }
+    get src() { return this._src; }
+    decode() { return new Promise((r) => { finishDecode = r; }); }
+  };
+  T.preloadScreen(smallMeta, 1200, true);
+  await H.tick(20);
+  A.eq('K4 warmImgs 在 im.decode() 完成前 isWarm 仍为 false', T.isWarm(rec.url), false);
+  finishDecode();
+  await H.tick(20);
+  A.eq('K5 im.decode() 完成后 isWarm 为 true', T.isWarm(rec.url), true);
+  delete globalThis.Image;
 }
 
 async function testLBgAbortAndPeekBest() {
@@ -375,6 +391,38 @@ async function testLBgAbortAndPeekBest() {
   A.eq('L3 thumbPeekBest 可同步命中用于慢图过渡', T.thumbPeekBest(bg), thUrl);
 }
 
+async function testMOpaquePngScreenJpeg() {
+  installEnv();
+  const encMimes = [];
+  globalThis.OffscreenCanvas = class extends globalThis.OffscreenCanvas {
+    convertToBlob(opts) {
+      encMimes.push(opts && opts.type);
+      return Promise.resolve({ fakeBlob: true, type: opts && opts.type, w: this.width, h: this.height });
+    }
+  };
+  H.loadScript('js/thumb.js');
+  const T = globalThis.Thumbs;
+  const makePngHead = (ct) => Uint8Array.from([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 10, 0, 0, 0, 10, 8, ct, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0x49, 0x44, 0x41, 0x54, 0, 0, 0, 0,
+  ]);
+  const rgbHead = makePngHead(2);
+  const rgbaHead = makePngHead(6);
+  const rgbMeta = meta24('png-rgb-1', {
+    name: 'rgb.png', rel: 'rgb.png', ext: 'png',
+    file: { type: 'image/png', slice: () => ({ arrayBuffer: async () => rgbHead.buffer }) },
+  });
+  const rgbaMeta = meta24('png-rgba-1', {
+    name: 'rgba.png', rel: 'rgba.png', ext: 'png',
+    file: { type: 'image/png', slice: () => ({ arrayBuffer: async () => rgbaHead.buffer }) },
+  });
+  await T.screenURL(rgbMeta, 1280);
+  await T.screenURL(rgbaMeta, 1280);
+  A.eq('M1 不透明 RGB PNG 屏幕代理走高速 image/jpeg 编码', encMimes[0], 'image/jpeg');
+  A.eq('M2 RGBA PNG 屏幕代理保留 image/webp 编码', encMimes[1], 'image/webp');
+}
+
 /* ============================================================ */
 (async () => {
   await testA();
@@ -389,5 +437,6 @@ async function testLBgAbortAndPeekBest() {
   await testJRawDragBigURL();
   await testKBigScreenShare();
   await testLBgAbortAndPeekBest();
+  await testMOpaquePngScreenJpeg();
   process.exit(A.finish('thumb 缓存层（A/B/C/G/I）') ? 0 : 1);
 })().catch((e) => { console.error(e); process.exit(1); });

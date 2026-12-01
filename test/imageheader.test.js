@@ -206,17 +206,17 @@ isNull('尺寸溢出上限 → null（明显是坏头）', size(png(9999999, 10)
   // 静态 PNG（IHDR 之后直接 IDAT）
   const staticPng = cat([
     [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
-    be32(13), [0x49, 0x48, 0x44, 0x52], be32(4), be32(4), [8, 6, 0, 0, 0],
-    be32(0), [0x49, 0x44, 0x41, 0x54],
+    be32(13), [0x49, 0x48, 0x44, 0x52], be32(4), be32(4), [8, 6, 0, 0, 0], [0, 0, 0, 0],
+    be32(0), [0x49, 0x44, 0x41, 0x54], [0, 0, 0, 0],
   ]);
   ok('静态 PNG 不判为动图', anim(staticPng) === false);
 
   // APNG：IHDR 之后有 acTL
   const apng = cat([
     [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
-    be32(13), [0x49, 0x48, 0x44, 0x52], be32(4), be32(4), [8, 6, 0, 0, 0],
-    be32(8), [0x61, 0x63, 0x54, 0x4C], [0, 0, 0, 2, 0, 0, 0, 0],
-    be32(0), [0x49, 0x44, 0x41, 0x54],
+    be32(13), [0x49, 0x48, 0x44, 0x52], be32(4), be32(4), [8, 6, 0, 0, 0], [0, 0, 0, 0],
+    be32(8), [0x61, 0x63, 0x54, 0x4C], [0, 0, 0, 2, 0, 0, 0, 0], [0, 0, 0, 0],
+    be32(0), [0x49, 0x44, 0x41, 0x54], [0, 0, 0, 0],
   ]);
   ok('APNG（带 acTL）判为动图', anim(apng) === true);
 
@@ -233,13 +233,68 @@ isNull('尺寸溢出上限 → null（明显是坏头）', size(png(9999999, 10)
   // 静态 WebP（VP8X，无 ANIM）
   const webpStill = cat([
     [0x52, 0x49, 0x46, 0x46], le32(64), [0x57, 0x45, 0x42, 0x50],
-    [0x56, 0x50, 0x38, 0x58],
+    [0x56, 0x50, 0x38, 0x58], le32(10), [0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   ]);
   ok('静态 WebP 不判为动图', anim(webpStill) === false);
+
+  // tEXt payload 内嵌伪 "acTL" 的静态 PNG 不误判为动图
+  const fakeActlPayload = [0x61, 0x63, 0x54, 0x4c, 0, 0, 0, 2];
+  const pngFakeActl = cat([
+    [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+    be32(13), [0x49, 0x48, 0x44, 0x52], new Array(13).fill(0), [0, 0, 0, 0],
+    be32(fakeActlPayload.length), [0x74, 0x45, 0x58, 0x74], fakeActlPayload, [0, 0, 0, 0],
+    be32(4), [0x49, 0x44, 0x41, 0x54], [1, 2, 3, 4], [0, 0, 0, 0],
+  ]);
+  ok('PNG tEXt 内嵌 acTL 字节不误判为动图', anim(pngFakeActl) === false);
+
+  // VP8L 码流内含伪 "ANIM" 字节不误判为动图
+  const webpVp8lFakeAnim = cat([
+    [0x52, 0x49, 0x46, 0x46], le32(32), [0x57, 0x45, 0x42, 0x50],
+    [0x56, 0x50, 0x38, 0x4c], le32(8), [0x2f, 0, 0, 0, 0x41, 0x4e, 0x49, 0x4d],
+  ]);
+  ok('WebP VP8L 码流含 ANIM 字节不误判为动图', anim(webpVp8lFakeAnim) === false);
+
+  // VP8X flags bit1 为 0 且 ICCP 含 "ANIM" 字节时不误判为动图
+  const webpVp8xNoAnimFlag = cat([
+    [0x52, 0x49, 0x46, 0x46], le32(48), [0x57, 0x45, 0x42, 0x50],
+    [0x56, 0x50, 0x38, 0x58], le32(10), [0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0x49, 0x43, 0x43, 0x50], le32(4), [0x41, 0x4e, 0x49, 0x4d],
+  ]);
+  ok('WebP VP8X 无动画标志位不误判为动图', anim(webpVp8xNoAnimFlag) === false);
 
   // JPEG / 垃圾数据 / 空
   ok('JPEG 不判为动图', anim(cat([[0xFF, 0xD8], be16(0xFFE0), [0, 0]])) === false);
   ok('空输入不抛错', anim(null) === false && anim(new Uint8Array(0)) === false);
+
+  // hasNoAlpha：判定是否明确无透明通道
+  const opaque = U.hasNoAlpha;
+  ok('hasNoAlpha 存在', typeof opaque === 'function');
+  const pngRgb = cat([
+    [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+    be32(13), [0x49, 0x48, 0x44, 0x52], be32(4), be32(4), [8, 2, 0, 0, 0], [0, 0, 0, 0],
+    be32(0), [0x49, 0x44, 0x41, 0x54], [0, 0, 0, 0],
+  ]);
+  const pngRgbTrns = cat([
+    [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+    be32(13), [0x49, 0x48, 0x44, 0x52], be32(4), be32(4), [8, 2, 0, 0, 0], [0, 0, 0, 0],
+    be32(6), [0x74, 0x52, 0x4E, 0x53], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0],
+    be32(0), [0x49, 0x44, 0x41, 0x54], [0, 0, 0, 0],
+  ]);
+  const pngRgba = cat([
+    [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+    be32(13), [0x49, 0x48, 0x44, 0x52], be32(4), be32(4), [8, 6, 0, 0, 0], [0, 0, 0, 0],
+    be32(0), [0x49, 0x44, 0x41, 0x54], [0, 0, 0, 0],
+  ]);
+  const webpVp8 = cat([[0x52, 0x49, 0x46, 0x46], le32(20), [0x57, 0x45, 0x42, 0x50], [0x56, 0x50, 0x38, 0x20]]);
+  const webpVp8xAlpha = cat([[0x52, 0x49, 0x46, 0x46], le32(30), [0x57, 0x45, 0x42, 0x50], [0x56, 0x50, 0x38, 0x58], le32(10), [0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+  ok('RGB PNG 无 tRNS 判为确定不透明', opaque(pngRgb) === true);
+  ok('RGB PNG 带 tRNS 保守判为有透明', opaque(pngRgbTrns) === false);
+  ok('RGBA PNG 判为可能有透明', opaque(pngRgba) === false);
+  ok('WebP VP8 判为不透明', opaque(webpVp8) === true);
+  ok('WebP VP8X 无 alpha 标志位判为不透明', opaque(webpVp8xNoAnimFlag) === true);
+  ok('WebP VP8X 带 alpha 标志位判为有透明', opaque(webpVp8xAlpha) === false);
+  ok('WebP VP8L 保守判为可能有透明', opaque(webpVp8lFakeAnim) === false);
+  ok('JPEG 判为确定不透明', opaque(cat([[0xFF, 0xD8], be16(0xFFE0), [0, 0]])) === true);
 }
 
 /* ============================================================

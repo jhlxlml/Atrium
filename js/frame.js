@@ -735,7 +735,11 @@
       if (tok !== this._tok || !this.on) return;             // 期间已切走 → 丢弃这次结果
       if (!ok) { this._skip(it); return; }
 
-      front.style.transform = it.r ? 'rotate(' + it.r + 'deg)' : '';
+      const quarter = (it.r === 90 || it.r === 270);
+      front.classList.toggle('fr-qrot', quarter);
+      front.style.transform = it.r
+        ? (quarter ? 'translate(-50%, -50%) rotate(' + it.r + 'deg)' : 'rotate(' + it.r + 'deg)')
+        : '';
       front.classList.add('fr-on');
       if (back) back.classList.remove('fr-on');
       this.cur = front;
@@ -750,7 +754,7 @@
       if (this.playing && A11y && A11y.liveThrottled) {
         A11y.liveThrottled('正在播放第 ' + (this.pos + 1) + ' / ' + this.order.length + ' 张：' + (it.n || ''), {
           key: 'slideshow',
-          intervalMs: Math.max(8000, (this.delay || 4000) * 2),
+          intervalMs: Math.max(8000, (this.ms || 4000) * 2),
         });
       }
       // 第一张真的画出来了 → 主进程这时才把主窗口藏起来（避免"黑一下"再出图）
@@ -775,11 +779,16 @@
     /** 把 url 装进 <img>，返回是否成功（含超时，坏图不能把相框卡死） */
     _loadInto(img, url) {
       return new Promise((resolve) => {
+        if (img.getAttribute('src') === url && img.complete && img.naturalWidth > 0) {
+          resolve(true);
+          return;
+        }
         let done = false;
         const fin = (v) => { if (!done) { done = true; clearTimeout(t); resolve(v); } };
         const t = setTimeout(() => fin(false), 20000);
         img.onload = () => fin(true);
         img.onerror = () => fin(false);
+        if (img.getAttribute('src') === url) img.removeAttribute('src');
         img.src = url;
       });
     },

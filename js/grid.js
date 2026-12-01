@@ -702,6 +702,7 @@
       if (!el) return;
       el._item = null;
       el._job = 0;
+      el._gen = (el._gen || 0) + 1;
       el._bigTried = false;
       el._thUpgrading = false;
       el._thumbCss = 0;
@@ -801,6 +802,7 @@
       el.setAttribute('aria-label', '查看 ' + meta.name);
       el._item = meta;
       el._job = this._token;
+      el._gen = (el._gen || 0) + 1;
       el._bigTried = false;
       el._thUpgrading = false;
       el._thumbCss = 0;
@@ -882,27 +884,30 @@
         所以长边需求 = 边长 × 长宽比 —— 否则宽图会被放大到发虚。 */
     _thumbCssW(meta, p) {
       const def = State.MODES[this.mode];
-      if (!(def && def.crop)) return p.w;
+      if (!(def && def.crop)) return Math.max(p.w, p.h);
       const a = this._aspect(meta);
       return Math.max(p.w, p.h * Math.max(a, 1 / a));
     },
 
-    _applyThumbUrl(meta, el, cssW, url, token) {
-      if (el._job !== token || !el.isConnected) return;
+    _applyThumbUrl(meta, el, cssW, url, token, gen) {
+      if (el._job !== token || el._gen !== gen || el._item !== meta || !el.isConnected) return;
       if (!url) { this._tryBigFallback(meta, el); return; } // 缩略管线失败 → 原图兜底
       const img = el._img; if (!img) return;
       el._thumbCss = cssW; // 记录本次请求对应的显示宽度（供升级判定）
       meta.state = 'loading';
       img.onload = () => {
-        if (el._job !== token || !el.isConnected) return;
+        if (el._job !== token || el._gen !== gen || el._item !== meta || !el.isConnected) return;
         img.classList.add('ld');
         meta.state = 'ok';
         this._noteRatio(meta, img.naturalWidth, img.naturalHeight, false);
       };
-      img.onerror = () => { if (el._job === token) this._tryBigFallback(meta, el); };
+      img.onerror = () => {
+        if (el._job === token && el._gen === gen && el._item === meta) this._tryBigFallback(meta, el);
+      };
       img.src = url;
       if (img.complete && img.naturalWidth > 0) {
         img.classList.add('ld');
+        meta.state = 'ok';
         this._noteRatio(meta, img.naturalWidth, img.naturalHeight, false);
       }
     },
@@ -910,14 +915,15 @@
     _loadThumb(meta, el, cssW) {
       if (meta.state === 'error') { this._markErr(el); return Promise.resolve(); }
       const token = el._job;
+      const gen = el._gen;
       // 已在内存 LRU 的缩略图走同步快路径，省去一次异步微任务排队
       const peek = Thumbs.thumbPeek ? Thumbs.thumbPeek(meta, cssW) : null;
       if (peek) {
-        this._applyThumbUrl(meta, el, cssW, peek, token);
+        this._applyThumbUrl(meta, el, cssW, peek, token, gen);
         return Promise.resolve();
       }
       return Thumbs.thumbURL(meta, cssW).then((url) => {
-        this._applyThumbUrl(meta, el, cssW, url, token);
+        this._applyThumbUrl(meta, el, cssW, url, token, gen);
       });
     },
 
@@ -929,14 +935,15 @@
       if (!url) { this._markErr(el); return; }
       const img = el._img; if (!img) return;
       const token = el._job;
+      const gen = el._gen;
       meta.state = 'loading';
       img.onload = () => {
-        if (el._job !== token || !el.isConnected) return;
+        if (el._job !== token || el._gen !== gen || el._item !== meta || !el.isConnected) return;
         img.classList.add('ld'); el.classList.add('lo');
         meta.state = 'ok';
         this._noteRatio(meta, img.naturalWidth, img.naturalHeight, true);   // 单列加载的是原图 → 真实尺寸
       };
-      img.onerror = () => { if (el._job === token) this._markErr(el); };
+      img.onerror = () => { if (el._job === token && el._gen === gen && el._item === meta) this._markErr(el); };
       img.src = url;
     },
 

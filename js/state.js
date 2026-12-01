@@ -384,7 +384,7 @@
     /** 清空全部旋转记录（设置面板「恢复默认」用）；返回清掉的条数 */
     clearRotations() {
       const n = rots.size;
-      if (n) { rots.clear(); saveRots(); Events.emit('rotation-changed', { meta: null, deg: 0, all: true }); }
+      if (n) { rots.clear(); saveRots(); rev++; Events.emit('rotation-changed', { meta: null, deg: 0, all: true }); }
       return n;
     },
     /** 已保存旋转的图片数 */

@@ -34,8 +34,9 @@
     while (i + 4 <= n) {
       if (u8[i] !== 0xff) { i++; continue; }
       const m = u8[i + 1];
+      if (m === 0xff) { i++; continue; } // 填充字节
       if (m === 0xd8 || (m >= 0xd0 && m <= 0xd7) || m === 0x01) { i += 2; continue; }
-      if (m === 0xd9) break;
+      if (m === 0xd9 || m === 0xda) break; // EOI / SOS 压缩流起点，不再向下扫
       if (i + 4 > n) break;
       const len = (u8[i + 2] << 8) | u8[i + 3];
       if (len < 2) break;
@@ -125,6 +126,8 @@
           case 0x8827: out.iso = gVal(type, vo); break;
           case 0x920a: out.focal = gRat(vo); break;
           case 0xa434: out.lens = ascii(dv, vo, cnt, end); break;
+          case 0xa002: out.pxW = gVal(type, vo); break;
+          case 0xa003: out.pxH = gVal(type, vo); break;
         }
       });
     }

@@ -761,8 +761,15 @@
     async deleteItem(meta) {
       const cap = this.canDelete(meta);
       if (cap === 'trash') {
-        // 带上 name/size：主进程据此写入“可撤销”的删除日志
-        const r = await global.Native.deleteFile(meta.path, { name: meta.name, size: meta.size });
+        const snap = (global.App && typeof global.App._metaSnap === 'function')
+          ? global.App._metaSnap(meta)
+          : {
+              id: meta.id, name: meta.name, rel: meta.rel, ext: meta.ext, size: meta.size,
+              lastModified: meta.lastModified, path: meta.path || null, sid: meta.sid || null,
+              srcName: meta.srcName || '', w: meta.w || 0, h: meta.h || 0, bad: !!meta.bad, state: 'idle',
+            };
+        // 带上 name/size/meta：主进程据此写入“可跨启动撤销”的完整删除记录
+        const r = await global.Native.deleteFile(meta.path, { name: meta.name, size: meta.size, meta: snap });
         return r || { ok: false, reason: 'failed' };
       }
       if (cap === 'fs') {
@@ -812,6 +819,7 @@
     global.addEventListener('pagehide', () => {
       if (thumbQueue.size) flushThumbCache();
       if (exifDirty.size) flushExif();
+      if (dimDirty.size) flushDims();
     });
   }
 

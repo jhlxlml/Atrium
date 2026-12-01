@@ -111,14 +111,18 @@ contextBridge.exposeInMainWorld('vfNative', {
   framePainted: (info) => ipcRenderer.invoke('vf:framePainted', info),
   /** 订阅"相框窗口已关闭"（只回传一个事件名，不透传 IpcRendererEvent） */
   onFrameClosed: (cb) => {
-    if (typeof cb !== 'function') return;
-    ipcRenderer.on('vf:frameClosed', () => { try { cb(); } catch (e) { /* 忽略 */ } });
+    if (typeof cb !== 'function') return () => {};
+    const h = () => { try { cb(); } catch (e) { /* 忽略 */ } };
+    ipcRenderer.on('vf:frameClosed', h);
+    return () => ipcRenderer.removeListener('vf:frameClosed', h);
   },
   /** 订阅"相框窗口被拖动后落位"，回传真实矩形 {x,y,width,height}。
       原生拖拽是系统行为，渲染进程拿不到过程，只能等拖完由主进程回传一次。 */
   onFrameMoved: (cb) => {
-    if (typeof cb !== 'function') return;
-    ipcRenderer.on('vf:frameMoved', (e, b) => { try { cb(b); } catch (err) { /* 忽略 */ } });
+    if (typeof cb !== 'function') return () => {};
+    const h = (e, b) => { try { cb(b); } catch (err) { /* 忽略 */ } };
+    ipcRenderer.on('vf:frameMoved', h);
+    return () => ipcRenderer.removeListener('vf:frameMoved', h);
   },
 
   /* ============================================================
@@ -127,8 +131,10 @@ contextBridge.exposeInMainWorld('vfNative', {
   /** 订阅原生菜单与托盘发过来的命令 id（只传字符串，不透传 IpcRendererEvent）。
       渲染层用 App.COMMANDS 分发；表里没有的 id 会被显式告警而不是静默丢弃。 */
   onCommand: (cb) => {
-    if (typeof cb !== 'function') return;
-    ipcRenderer.on('vf:cmd', (e, cmd) => { try { cb(String(cmd || '')); } catch (err) { /* 忽略 */ } });
+    if (typeof cb !== 'function') return () => {};
+    const h = (e, cmd) => { try { cb(String(cmd || '')); } catch (err) { /* 忽略 */ } };
+    ipcRenderer.on('vf:cmd', h);
+    return () => ipcRenderer.removeListener('vf:cmd', h);
   },
 
   /** 把菜单勾选态推给主进程（模式 / 收藏筛选 / 隐私模式 / 置顶 / 是否有选中） */

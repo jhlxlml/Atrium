@@ -146,6 +146,7 @@
       this.stage.addEventListener('pointerdown', (e) => this._pd(e));
       global.addEventListener('pointermove', (e) => this._pm(e));
       global.addEventListener('pointerup', (e) => this._pu(e));
+      global.addEventListener('pointercancel', (e) => this._pu(e));
       this.stage.addEventListener('wheel', (e) => this._wheel(e), { passive: false });
       // 触摸屏双指缩放（触控板捏合走上面的 ctrlKey wheel 分支）
       this.stage.addEventListener('touchstart', (e) => this._tstart(e), { passive: false });
@@ -433,8 +434,7 @@
       const prevUrl = this._pinnedURL || this.img.getAttribute('src');
       const imgReady = this.img.classList.contains('ld') && !!prevUrl;
       const keepExistingHold = !imgReady && !!(this.holdImg && this.holdImg.classList.contains('ld') && this._holdPinnedURL);
-      // 已在 warmImgs 预解码的命中图微秒级可出帧，跳过 holdImg 双图层拷贝与销毁，减少软件合成负担
-      const canHold = !fast && !isWarm && (Math.abs(this.scale - this.base) < 0.002 || Math.abs(this.scale - 1) < 0.002) && !this._fadeIn
+      const canHold = !fast && (Math.abs(this.scale - this.base) < 0.002 || Math.abs(this.scale - 1) < 0.002) && !this._fadeIn
         && (imgReady || keepExistingHold);
       if (canHold && this.holdImg) {
         if (imgReady) {
@@ -471,10 +471,13 @@
       if (this._preT) { clearTimeout(this._preT); this._preT = 0; }
       if (this._settleT) { clearTimeout(this._settleT); this._settleT = 0; }
       if (this._holdThumbT) { clearTimeout(this._holdThumbT); this._holdThumbT = 0; }
-      // 翻页时作废尚未开工的旧预取，避免在途任务占住 screenChain 拖慢当前张与新邻张（不清理 warmImgs，让刚预热完的下一张可立即命中）
+      // 若 <=4MP 小图恰好在途预取中，先提权再清理其他过时预取；大图/慢图(>4MP)直接中止后台编码让原图直解上屏
+      const curMp = (meta.w > 0 && meta.h > 0) ? (meta.w * meta.h) : 0;
+      const inflightQuick = (!peek && !fast && curMp > 0 && curMp <= 4e6 && global.Thumbs && Thumbs.screenInflight)
+        ? Thumbs.screenInflight(meta, cssW)
+        : null;
       if (global.Thumbs && global.Thumbs.cancelPrefetch) global.Thumbs.cancelPrefetch(false);
       this._updateStripSel();
-      this._checkStripEnd();
       /* 条带的填充窗口要跟着当前张走：翻到第 500 张时，第 500±30 这一段才值得解码。
          连翻期间这里会被 _fillStrip 里的"让路"分支挡住（延后 140ms 再来），
          正好实现"快速连翻时不生成无关的后台缩略图"。 */
@@ -551,7 +554,11 @@
           if (rec && rec.thumb) { start(null); return; }
           this._showErr('浏览器无法解码这张图片');
         };
-        this._setSrc(url);
+        if (this.img.getAttribute('src') === url && this.img.complete && this.img.naturalWidth > 0) {
+          this.img.onload();
+        } else {
+          this._setSrc(url);
+        }
       };
 
       this.scale = 1; this.tx = 0; this.ty = 0; this.base = 1;
@@ -636,9 +643,8 @@
             this._showHoldThumb(meta, bestThumb, still);
           }, isSlow ? 0 : 50);
         }
-        const inflight = Thumbs.screenInflight ? Thumbs.screenInflight(meta, cssW) : null;
-        if (inflight) {
-          inflight.then((rec) => { if (still()) start(rec); });
+        if (inflightQuick) {
+          inflightQuick.then((rec) => { if (still()) start(rec); });
         } else {
           start(null);
         }
@@ -661,8 +667,11 @@
       const w = (meta && meta.w > 0) ? meta.w : 0;
       const h = (meta && meta.h > 0) ? meta.h : 0;
       if (!w || !h) return Math.max(320, Math.min(aw, ah) * 1.6);
-      // 旋转 90°/270° 时长宽互换
-      const ar = (this.rot % 180 === 0) ? (w / h) : (h / w);
+      // 按目标图片自身的旋转角计算，避免预取邻图时误套当前张旋转角造成缓存档位失配
+      const rot = (meta === this.meta)
+        ? this.rot
+        : ((global.State && State.rotationOf) ? State.rotationOf(meta) : 0);
+      const ar = (rot % 180 === 0) ? (w / h) : (h / w);
       return Math.max(320, Math.min(aw, ah * ar));
     },
 
@@ -779,10 +788,12 @@
       if (!meta || this._full || this._upgrading || !this.nw) return;
       const runWith = (url) => {
         if (!url || !this.openFlag || this.meta !== meta) { this._upgrading = false; return; }
-        const oldNat = this.nw, oldScale = this.scale, oldBase = this.base;
+        const oldNat = this.nw, oldBase = this.base;
         const prev = this.img.onload;
+        const prevErr = this.img.onerror;
         this.img.onload = () => {
           this.img.onload = prev;
+          this.img.onerror = prevErr;
           this._upgrading = false;
           if (!this.openFlag || this.meta !== meta) return;
           const newNat = this.img.naturalWidth;
@@ -790,12 +801,18 @@
           const k = oldNat / newNat;
           this.nw = newNat; this.nh = this.img.naturalHeight;
           this.origW = newNat; this.origH = this.nh;
-          this.scale = oldScale * k;
+          // 基于当前实时的 this.scale 比例折算，保留加载期间用户继续缩放后的倍率
+          this.scale = this.scale * k;
           this.base = oldBase * k;
           this._full = true;
           this._rec = null;
           if (Loader && Loader.recordDims) Loader.recordDims(meta, newNat, this.nh);
           this.apply();          // 只重算 transform：不动类名、不动 src 之外的东西 → 视觉零跳变
+        };
+        this.img.onerror = () => {
+          this.img.onload = prev;
+          this.img.onerror = prevErr;
+          this._upgrading = false;
         };
         this._setSrc(url);
       };
@@ -922,30 +939,15 @@
       const dir = this._navDir === -1 ? -1 : 1;
       const i1 = (this.i + dir + n) % n;
       const iPrev = (this.i - dir + n) % n;
-      const i2 = (this.i + dir * 2 + n) % n;
       const m1 = this.list[i1];
       const mPrev = this.list[iPrev];
-      const m2 = this.list[i2];
       // 1) 按当前浏览方向优先预取下一张（1 级优先）
       if (m1 && i1 !== this.i) Thumbs.preloadScreen(m1, this._needPx(m1), true);
-      // 2) 反方向相邻张仅在未命中缓存时补预取，刚翻过的图已命中缓存则不排队
+      // 2) 反方向相邻张仅在未命中缓存时补预取，避免多路并发重编码抢占当前帧/下一张资源
       if (mPrev && iPrev !== this.i && iPrev !== i1) {
         const wPrev = this._needPx(mPrev);
         if (!Thumbs.screenPeek || !Thumbs.screenPeek(mPrev, wPrev)) {
           Thumbs.preloadScreen(mPrev, wPrev, false);
-        }
-      }
-      // 3) 沿浏览方向超前预取再下一张（+2），连续手动点击翻页时可直接命中
-      if (n > 2 && m2 && i2 !== this.i && i2 !== i1 && i2 !== iPrev) {
-        Thumbs.preloadScreen(m2, this._needPx(m2), false);
-      }
-      // 4) 若当前张本身是大图/慢图且尚未缓存屏幕代，在后台补建（供跳回或跨步回翻时瞬时命中）
-      const cur = this.meta;
-      if (cur && !cur.bad && Thumbs.screenPeek) {
-        const mpCur = (cur.w > 0 && cur.h > 0) ? (cur.w * cur.h) : 0;
-        if (mpCur > 4e6 || (cur.size || 0) > 4 * 1024 * 1024) {
-          const wCur = this._needPx(cur);
-          if (!Thumbs.screenPeek(cur, wCur)) Thumbs.preloadScreen(cur, wCur, false);
         }
       }
     },
@@ -1111,8 +1113,8 @@
         if (this._cmpPinnedURL && this._cmpPinnedURL !== u && T && T.unpinURL) T.unpinURL(this._cmpPinnedURL);
         this._cmpPinnedURL = u;
         if (T && T.pinURL) T.pinURL(u);
-        this._cmpNw = (rec && rec.tw) || meta.w || 0;
-        this._cmpNh = (rec && rec.th) || meta.h || 0;
+        this._cmpNw = (rec && rec.w) || (rec && rec.tw) || meta.w || 0;
+        this._cmpNh = (rec && rec.h) || (rec && rec.th) || meta.h || 0;
         this.cmpImg.classList.remove('ld');
         this.cmpImg.onload = () => {
           if (!this.compareOn || this.cmpMeta !== meta) return;
@@ -1494,6 +1496,7 @@
         meta._exifP = p;
         p.then((r) => {
           meta._exif = r && r.ok ? r : null;
+          meta._exifDone = true;
           if (this.infoOn && this.meta === meta) this._renderInfo();
         });
       }
@@ -1525,7 +1528,7 @@
         html += '<div class="lb-info-row"><span class="lb-info-k">' + Util.esc(k) + '</span><span class="lb-info-v">' + Util.esc(String(v)) + '</span></div>';
       }
       if (!ex) {
-        const note = meta._exifP
+        const note = meta._exifDone
           ? '该文件不含可读的 EXIF 元数据'
           : '正在读取元数据…';
         html += '<div class="lb-info-note">' + note + '</div>';
@@ -1562,6 +1565,7 @@
          等于打开灯箱的瞬间同时发起 1200 份「解码原图 + 缩放 + 编码」，
          把主线程和 CPU 一起打满，紧接着的第一次切图就被拖慢（v1.20.8）。 */
       const slots = new Array(shown);
+      const frag = document.createDocumentFragment();
       for (let k = 0; k < shown; k++) {
         const m = this.list[k];
         const b = document.createElement('button');
@@ -1581,15 +1585,18 @@
         }
         b.appendChild(ic);
         b.addEventListener('click', () => {
-          this.i = k; this.meta = m;
+          const idx = this.list.indexOf(m);
+          if (idx < 0) return;
+          this.i = idx; this.meta = m;
           this._lastNavAt = (global.performance && performance.now) ? performance.now() : Date.now();
           this.render();
           b.scrollIntoView({ inline: 'center', block: 'nearest', behavior: Util.scrollBehavior() });
         });
         b._idx = k;
-        this.strip.appendChild(b);
+        frag.appendChild(b);
         slots[k] = { b: b, ic: ic, img: img, m: m };
       }
+      this.strip.appendChild(frag);
       this._stripSlots = slots;
       this._stripGen = (this._stripGen || 0) + 1;   // 世代：旧世代的在途结果不再回写
       this._stripBusy = 0;
@@ -1724,7 +1731,15 @@
         cur.classList.add('is-cur');
         const m = this.list[this.i];
         cur.classList.toggle('is-fav', !!m && State.isFav(m.id));
-        if (this.openFlag && this.strip.hidden === false) cur.scrollIntoView({ inline: 'center', block: 'nearest', behavior: Util.scrollBehavior() });
+        if (this.openFlag && this.strip.hidden === false) {
+          const raf = global.requestAnimationFrame || ((fn) => fn());
+          const targetIdx = this.i;
+          raf(() => {
+            if (!this.openFlag || this.strip.hidden || this.i !== targetIdx) return;
+            cur.scrollIntoView({ inline: 'center', block: 'nearest', behavior: Util.scrollBehavior() });
+            this._checkStripEnd();
+          });
+        }
       }
       this._stripCur = this.i;
     },

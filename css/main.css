@@ -679,11 +679,18 @@ input[type="range"]::-moz-range-thumb {
 .tile-ph {
   position: absolute; inset: 0; overflow: hidden;
 }
-/* 该图被旋转过 90°/270° 时，占位框宽高由 JS 按瓦片宽高对调后内联写入；
-   这里只负责「居中 + 整体转 90°」，旋转后渲染外框恰好仍是瓦片本身，不溢出。 */
-.tile.r90 .tile-ph {
+/* 该图被旋转过 90°/180°/270° 时：90°/270° 由 JS 对调宽高后居中旋转，180° 原框倒置 */
+.tile.r90 .tile-ph,
+.tile[data-rot="90"] .tile-ph {
   inset: auto; top: 50%; left: 50%;
   transform: translate(-50%, -50%) rotate(90deg);
+}
+.tile[data-rot="180"] .tile-ph {
+  transform: rotate(180deg);
+}
+.tile[data-rot="270"] .tile-ph {
+  inset: auto; top: 50%; left: 50%;
+  transform: translate(-50%, -50%) rotate(270deg);
 }
 .tile img {
   width: 100%; height: 100%;
@@ -1674,12 +1681,16 @@ body.has-wco .sidebar {
    隐私模式（闭眼）：全部图片呈磨玻璃模糊，保护内容不被旁观
    ============================================================ */
 body.privacy-blur .tile img,
-body.privacy-blur .tile .tile-ph,
-body.privacy-blur .tv-card img,
-body.privacy-blur .tv-card .tv-ph {
+body.privacy-blur .tv-card img {
   filter: blur(14px) saturate(.85);
   transform: scale(1.06);
   transition: filter .28s var(--ease), transform .28s var(--ease);
+}
+/* 占位容器只施加模糊而不覆写 transform，避免覆盖 .tile[data-rot] 的旋转变换 */
+body.privacy-blur .tile .tile-ph,
+body.privacy-blur .tv-card .tv-ph {
+  filter: blur(14px) saturate(.85);
+  transition: filter .28s var(--ease);
 }
 /* 单列整屏模式同样模糊（更大幅，整屏图更需遮挡） */
 body.privacy-blur .single-tile img { filter: blur(20px) saturate(.85) !important; }

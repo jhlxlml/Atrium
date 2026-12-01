@@ -281,6 +281,55 @@ async function testCancelPrefetch() {
   grid.forEach((p) => p.catch(() => {}));
 }
 
+/* ============================================================
+   desired 队列优先级：同为 prio=2 时，可视区 desired 条目先于离屏出队
+   ============================================================ */
+async function testDesiredPriority() {
+  installEnv();
+  H.loadScript('js/thumb.js');
+  const T = globalThis.Thumbs;
+
+  const jobs = [];
+  for (let i = 0; i < 6; i++) jobs.push(T.thumbURL(mk('fill' + i), 200, 2));
+  await settle();
+
+  jobs.push(T.thumbURL(mk('off0'), 200, 2));
+  jobs.push(T.thumbURL(mk('off1'), 200, 2));
+  jobs.push(T.thumbURL(mk('vis0'), 200, 2));
+  await settle();
+
+  T.setDesired(new Set(['vis0']));
+  release('fill0');
+  await settle();
+
+  A.eq('desired 队列优先：同为 2 级时 vis0 先于 off0/off1 出队', started[6], 'vis0');
+  jobs.forEach((p) => p.catch(() => {}));
+}
+
+/* ============================================================
+   灯箱打开时限制 >=2 级并发为 2，给 0/1 级主图与邻图保留解码槽
+   ============================================================ */
+async function testLightboxThrottle() {
+  installEnv();
+  globalThis.Lightbox = { isOpen: () => true };
+  H.loadScript('js/thumb.js');
+  const T = globalThis.Thumbs;
+
+  const jobs = [];
+  for (let i = 0; i < 6; i++) jobs.push(T.thumbURL(mk('g' + i), 200, 2));
+  await settle();
+  A.eq('灯箱打开时 prio=2 最多开 2 个', started.length, 2);
+
+  jobs.push(T.screenURL(mk('lb0'), 1000, 0));
+  jobs.push(T.screenURL(mk('lb1'), 1000, 1));
+  await settle();
+  A.ok('灯箱打开时 prio=0/1 不受 prio=2 限制立即抢占剩余槽位',
+    started.includes('lb0') && started.includes('lb1'));
+
+  delete globalThis.Lightbox;
+  jobs.forEach((p) => p.catch(() => {}));
+}
+
 /* ============================================================ */
 (async () => {
   await testP1();
@@ -289,6 +338,8 @@ async function testCancelPrefetch() {
   await testP4();
   await testP5();
   await testCancelPrefetch();
+  await testDesiredPriority();
+  await testLightboxThrottle();
   const ok = A.finish('调度器（统一优先级）');
   process.exit(ok ? 0 : 1);
 })();

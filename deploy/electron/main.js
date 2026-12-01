@@ -11,6 +11,7 @@
    运行前提：Win10/11（目标机无需任何安装，直接跑本目录里的 exe）
    ============================================================ */
 'use strict';
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
 const { app, BrowserWindow, dialog, ipcMain, net, protocol, screen, session, shell } = require('electron');
 const path = require('path');
 const fsx = require('fs');
@@ -21,6 +22,7 @@ const pathAuth = require('./pathauth.js');     // vf://pic 的读盘授权（纯
 const crashLib = require('./crashlib.js');     // 崩溃兜底页的 HTML（纯逻辑，可单测）
 const lastDirRec = require('./lastdir.js');    // 「上次目录」记录的解析/序列化（纯逻辑，可单测）
 const { pathToFileURL } = require('url');
+const { Readable } = require('stream');
 const { createDesktop } = require('./desktop.js');   // 桌面集成（菜单/托盘/任务栏）
 const fs = fsx.promises;
 
@@ -180,76 +182,123 @@ async function readTrashLog() {
     return (j && Array.isArray(j.items)) ? j.items : [];
   } catch (e) { return []; }
 }
-/** 原子写：先写 .tmp 再 rename。半截的 JSON 会让下次启动读不出整份删除日志
- *  （撤销历史全丢），而"写了一半"恰恰是断电/崩溃时最常见的结果。
- *  失败时**抛错**，由 trashAdd 转成结果 —— 静默吞掉会让"文件已进回收站、
- *  但撤销记录没写进去"变成一个用户完全看不见的状态。 */
+/** 原子写 + 唯一临时文件，配合串行锁防止并发写覆盖或 rename ENOENT */
+let trashLogQueue = Promise.resolve();
+function withTrashLogLock(fn) {
+  const p = trashLogQueue.then(fn, fn);
+  trashLogQueue = p.catch(() => {});
+  return p;
+}
 async function writeTrashLog(items) {
   const f = trashFile();
-  const tmp = f + '.tmp';
+  const tmp = f + '.tmp' + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 6);
   await fs.writeFile(tmp, JSON.stringify({ v: 1, items }), 'utf8');
-  await fs.rename(tmp, f);
-}
-/** 追加一条删除记录。返回 { ok } | { ok:false, message }，不抛。 */
-async function trashAdd(rec) {
   try {
-    const items = await readTrashLog();
-    items.unshift(rec);
-    await writeTrashLog(items.slice(0, TRASH_MAX));
-    return { ok: true };
+    await fs.rename(tmp, f);
   } catch (e) {
-    return { ok: false, message: String((e && e.message) || e) };
+    await fs.unlink(tmp).catch(() => {});
+    throw e;
   }
 }
-async function trashDrop(id) {
-  try {
-    const items = await readTrashLog();
-    const next = items.filter((r) => !r || r.id !== id);
-    if (next.length !== items.length) await writeTrashLog(next);
-    return true;
-  } catch (e) { return false; }
+/** 追加一条或多条删除记录。返回 { ok } | { ok:false, message }，不抛。 */
+function trashAddMany(recs) {
+  if (!recs || !recs.length) return Promise.resolve({ ok: true });
+  return withTrashLogLock(async () => {
+    try {
+      const items = await readTrashLog();
+      for (let i = recs.length - 1; i >= 0; i--) items.unshift(recs[i]);
+      await writeTrashLog(items.slice(0, TRASH_MAX));
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, message: String((e && e.message) || e) };
+    }
+  });
+}
+function trashAdd(rec) { return trashAddMany([rec]); }
+function trashDropMany(ids) {
+  const set = ids instanceof Set ? ids : new Set(ids || []);
+  if (!set.size) return Promise.resolve(true);
+  return withTrashLogLock(async () => {
+    try {
+      const items = await readTrashLog();
+      const next = items.filter((r) => !r || !set.has(r.id));
+      if (next.length !== items.length) await writeTrashLog(next);
+      return true;
+    } catch (e) { return false; }
+  });
+}
+function trashDrop(id) { return trashDropMany([id]); }
+
+/* ---- $I 元数据解析（Win10+ v2 / 老版 v1），全异步 + 短时扫盘索引复用 ---- */
+async function parseTrashInfo(file) {
+  try { return trashLib.parseTrashInfoBuf(await fs.readFile(file)); }
+  catch (e) { return null; }
 }
 
-/* ---- $I 元数据解析（Win10+ v2 / 老版 v1）----
-   字节布局与"安全整数"校验都在 trashlib.js 里（纯函数，可单测）；
-   这里只负责读文件。 */
-function parseTrashInfo(file) {
-  try { return trashLib.parseTrashInfoBuf(fsx.readFileSync(file)); }
-  catch (e) { return null; }
+const rbScanCache = new Map(); // root -> { ts, promise }
+const RB_CACHE_TTL = 2000;
+function invalidateRbCache(origPath) {
+  try {
+    const rb = path.join(path.parse(origPath).root, '$Recycle.Bin');
+    rbScanCache.delete(rb);
+  } catch (e) { /* 忽略 */ }
+}
+async function listRbInfoEntries(rb) {
+  const nowTs = Date.now();
+  const cached = rbScanCache.get(rb);
+  if (cached && (nowTs - cached.ts) < RB_CACHE_TTL) return cached.promise;
+  const p = (async () => {
+    let sids = [];
+    try { sids = await fs.readdir(rb); } catch (e) { return []; }
+    const out = [];
+    for (const sid of sids) {
+      if (sid === 'desktop.ini') continue;
+      let ents = [];
+      try { ents = await fs.readdir(path.join(rb, sid)); } catch (e) { continue; }
+      for (const n of ents) {
+        if (!trashLib.isInfoName(n)) continue;
+        out.push({
+          n,
+          iFile: path.join(rb, sid, n),
+          rFile: path.join(rb, sid, trashLib.rNameOf(n)),
+          mt: undefined,
+          rec: undefined,
+        });
+      }
+    }
+    return out;
+  })();
+  rbScanCache.set(rb, { ts: nowTs, promise: p });
+  return p;
 }
 
 /** 在回收站里定位刚被删除的文件：匹配原路径（+大小+删除时刻），同一路径取最新一条
  *  sizeHint / afterMs 由 trashLib.hintsOf 校验过，0 表示"不限制" */
 async function findTrashed(origPath, sizeHint, afterMs) {
   const rb = path.join(path.parse(origPath).root, '$Recycle.Bin');
-  let sids = [];
-  try { sids = await fs.readdir(rb); } catch (e) { return null; }
+  const infos = await listRbInfoEntries(rb);
+  if (!infos.length) return null;
   const want = String(origPath).toLowerCase();
   const hits = [];
-  for (const sid of sids) {
-    if (sid === 'desktop.ini') continue;
-    let ents = [];
-    try { ents = await fs.readdir(path.join(rb, sid)); } catch (e) { continue; }
-    for (const n of ents) {
-      if (!trashLib.isInfoName(n)) continue; // 只看 $I…
-      const iFile = path.join(rb, sid, n);
-      /* 先用 $I 的 mtime 粗筛（见 trashlib.mtimeMayMatch）：
-         回收站可能有几万个条目，每还原一张都全站读一遍+stat 一遍，
-         在条目多的机器上会从毫秒级涨到分钟级。粗筛只做"排除"，
-         命中与否仍由下面的 matchRecord 决定。 */
+  const BATCH = 24;
+  for (let i = 0; i < infos.length; i += BATCH) {
+    const chunk = infos.slice(i, i + BATCH);
+    await Promise.all(chunk.map(async (it) => {
+      const { iFile, rFile } = it;
       if (afterMs) {
-        let mt = 0;
-        try { mt = fsx.statSync(iFile).mtimeMs; } catch (e) { continue; }
-        if (!trashLib.mtimeMayMatch(mt, afterMs)) continue;
+        if (it.mt === undefined) {
+          try { it.mt = (await fs.stat(iFile)).mtimeMs; } catch (e) { it.mt = 0; }
+        }
+        if (!it.mt || !trashLib.mtimeMayMatch(it.mt, afterMs)) return;
       }
-      const rec = parseTrashInfo(iFile);
-      if (!trashLib.matchRecord(rec, want, sizeHint, afterMs)) continue;
-      const rFile = path.join(rb, sid, trashLib.rNameOf(n));
+      if (it.rec === undefined) it.rec = await parseTrashInfo(iFile);
+      const rec = it.rec;
+      if (!trashLib.matchRecord(rec, want, sizeHint, afterMs)) return;
       let isFile = false;
-      try { isFile = fsx.statSync(rFile).isFile(); } catch (e) { isFile = false; }
-      if (!isFile) continue;
-      hits.push({ ms: rec.ms, size: rec.size, rFile, iFile: iFile });
-    }
+      try { isFile = (await fs.stat(rFile)).isFile(); } catch (e) { isFile = false; }
+      if (!isFile) return;
+      hits.push({ ms: rec.ms, size: rec.size, rFile, iFile });
+    }));
   }
   return trashLib.pickNewest(hits);
 }
@@ -277,6 +326,7 @@ async function restoreFromTrash(origPath, sizeHint, afterMs) {
     }
   }
   await fs.unlink(hit.iFile).catch(() => {});
+  invalidateRbCache(origPath);
   const st2 = await fs.stat(origPath).catch(() => null);
   if (!st2 || !st2.isFile()) return { ok: false, reason: 'verify-failed' };
   return { ok: true, size: st2.size };
@@ -290,8 +340,19 @@ async function readLast() {
   try { return lastDirRec.parse(await fs.readFile(lastFile(), 'utf8')); }
   catch (e) { return null; }
 }
-async function writeLast(dir, granted) {
-  try { await fs.writeFile(lastFile(), lastDirRec.serialize(dir, granted), 'utf8'); } catch (e) { /* 忽略 */ }
+let lastDirQueue = Promise.resolve();
+function writeLast(dir, granted) {
+  lastDirQueue = lastDirQueue.then(async () => {
+    const f = lastFile();
+    const tmp = f + '.tmp' + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 6);
+    try {
+      await fs.writeFile(tmp, lastDirRec.serialize(dir, granted), 'utf8');
+      await fs.rename(tmp, f);
+    } catch (e) {
+      await fs.unlink(tmp).catch(() => {});
+    }
+  });
+  return lastDirQueue;
 }
 
 /* ---------- 递归列目录（并发有界，只收集图片元数据，绝不复制内容） ---------- */
@@ -362,9 +423,20 @@ const picAuth = pathAuth.createAllowlist();
    持久化的上次目录（autoDir）能授予**，loadDir 只校验、不授予。 */
 const dirTrust = pathAuth.createDirTrust();
 
+const REALPATH_TTL_MS = 2000;
+const REALPATH_MAX = 2048;
+const realPathCache = new Map();
+const dirRealCache = new Map();
+
+function invalidateRealCache() {
+  realPathCache.clear();
+  dirRealCache.clear();
+}
+
 /** 授予一个目录（对话框/上次目录专用）：同时登记字面路径与真实路径。
     真实路径是必需的 —— 授权根本身可能就是一个目录联接点。 */
 async function grantDir(dir) {
+  invalidateRealCache();
   let real = null;
   try { real = await fs.realpath(dir); } catch (e) { real = null; }
   picAuth.add(dir); if (real) picAuth.add(real);
@@ -380,8 +452,33 @@ async function grantDir(dir) {
  */
 async function picAllowed(p) {
   if (!picAuth.has(p)) return false;
+  const nowTs = Date.now();
+  const hit = realPathCache.get(p);
   let real = null;
-  try { real = await fs.realpath(p); } catch (e) { return false; }
+  if (hit && nowTs - hit.ts < REALPATH_TTL_MS) {
+    real = hit.real;
+  } else {
+    const parent = path.dirname(p);
+    const dHit = dirRealCache.get(parent);
+    if (dHit && nowTs - dHit.ts < REALPATH_TTL_MS) {
+      try {
+        const lst = await fs.lstat(p);
+        if (!lst.isSymbolicLink()) real = path.join(dHit.real, path.basename(p));
+      } catch (e) { real = null; }
+    }
+    if (!real) {
+      try { real = await fs.realpath(p); } catch (e) { return false; }
+      if (!dHit || nowTs - dHit.ts >= REALPATH_TTL_MS) {
+        try {
+          const rp = await fs.realpath(parent);
+          if (dirRealCache.size >= 512) dirRealCache.clear();
+          dirRealCache.set(parent, { real: rp, ts: nowTs });
+        } catch (e) { /* 忽略 */ }
+      }
+    }
+    if (realPathCache.size >= REALPATH_MAX) realPathCache.clear();
+    realPathCache.set(p, { real, ts: nowTs });
+  }
   if (picAuth.has(real)) return true;
   trace('pic-deny-real ' + p + ' -> ' + real);
   return false;
@@ -409,9 +506,43 @@ async function canAccessUserPath(p) {
   return (await picAllowed(p)) || (await exportAllowed(p));
 }
 
-function toResponse(resp, status) {
-  return resp && resp.ok ? resp : new Response(null, { status: status || 404 });
+const RAW_PREVIEW_MAX_ITEMS = 20;
+const RAW_PREVIEW_MAX_BYTES = 48 * 1024 * 1024;
+const rawPreviewCache = new Map(); // key -> Buffer
+let rawPreviewBytes = 0;
+
+function rawCacheGet(k) {
+  const b = rawPreviewCache.get(k);
+  if (!b) return null;
+  rawPreviewCache.delete(k);
+  rawPreviewCache.set(k, b);
+  return b;
 }
+function rawCacheSet(k, b) {
+  if (!b || b.length > RAW_PREVIEW_MAX_BYTES) return;
+  if (rawPreviewCache.has(k)) {
+    rawPreviewBytes -= rawPreviewCache.get(k).length;
+    rawPreviewCache.delete(k);
+  }
+  rawPreviewCache.set(k, b);
+  rawPreviewBytes += b.length;
+  while (rawPreviewCache.size > RAW_PREVIEW_MAX_ITEMS || rawPreviewBytes > RAW_PREVIEW_MAX_BYTES) {
+    const oldest = rawPreviewCache.keys().next().value;
+    if (!oldest) break;
+    rawPreviewBytes -= rawPreviewCache.get(oldest).length;
+    rawPreviewCache.delete(oldest);
+  }
+}
+
+const PIC_MIME = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg',
+  png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+  bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif',
+  ico: 'image/x-icon', cur: 'image/x-icon',
+  tif: 'image/tiff', tiff: 'image/tiff',
+  heic: 'image/heic', heif: 'image/heif',
+};
+
 async function handleVf(req) {
   try {
     const u = new URL(req.url);
@@ -436,30 +567,45 @@ async function handleVf(req) {
       /* 字面判定通过还不够：符号链接 / 目录联接点会把路径指到授权根之外。
          真实路径也必须落在某个授权根之下（见 picAllowed 的注释）。 */
       if (!(await picAllowed(abs))) return new Response('forbidden', { status: 403 });
-      try { const st = await fs.stat(abs); if (!st.isFile()) return new Response('not found', { status: 404 }); }
+      let fileSt = null;
+      try { const st = await fs.stat(abs); if (!st.isFile()) return new Response('not found', { status: 404 }); fileSt = st; }
       catch (e) { return new Response('not found', { status: 404 }); }
       const ext = extOf(abs);
       if (rawLib.isRawExt(ext)) {
-        const preview = await rawLib.extractFilePreview(abs);
+        const rk = `${abs}|${fileSt.size}|${Math.round(fileSt.mtimeMs)}`;
+        let preview = rawCacheGet(rk);
+        if (!preview) {
+          preview = await rawLib.extractFilePreview(abs);
+          if (preview) rawCacheSet(rk, preview);
+        }
         if (!preview) return new Response('no raw preview', { status: 415 });
         return new Response(preview, {
           status: 200,
           headers: {
             'Content-Type': 'image/jpeg',
+            'Content-Length': String(preview.length),
             'Access-Control-Allow-Origin': 'vf://app',
             'Cache-Control': u.searchParams.has('v') ? 'private, max-age=600' : 'no-store',
           },
         });
       }
+      const cc = u.searchParams.has('v') ? 'private, max-age=600' : 'no-store';
+      if (Readable && typeof Readable.toWeb === 'function') {
+        const rs = fsx.createReadStream(abs);
+        return new Response(Readable.toWeb(rs), {
+          status: 200,
+          headers: {
+            'Content-Type': PIC_MIME[ext] || 'application/octet-stream',
+            'Content-Length': String(fileSt.size),
+            'Access-Control-Allow-Origin': 'vf://app',
+            'Cache-Control': cc,
+          },
+        });
+      }
       const resp = await net.fetch(pathToFileURL(abs).toString());
-      /* 渲染进程要用 fetch 把图片读成 Blob 才能走「解码即降采样」，
-         而 vf://app 与 vf://pic 是两个源，跨源取必须显式放行。
-         **只放行 vf://app 这一个源**（原来是 `*`：任何源都能读回图片字节，
-         配合"读任意路径"就是一个跨源任意文件读取）。 */
       const h = new Headers(resp.headers);
       h.set('Access-Control-Allow-Origin', 'vf://app');
-      // 带 ?v=size_mtime 版本戳的请求允许短期私有缓存，让回翻与预热可直接命中；无版本戳保持 no-store
-      h.set('Cache-Control', u.searchParams.has('v') ? 'private, max-age=600' : 'no-store');
+      h.set('Cache-Control', cc);
       return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
     }
     return new Response('unknown host', { status: 404 });
@@ -554,7 +700,7 @@ function wireIpc() {
      一批 100 张里混进一个不该给的路径，其余 99 张没有理由跟着失败，
      但也不能悄悄跳过 —— 用户要能看出"这张没导出"以及为什么。 */
   ipcMain.handle('vf:exportFiles', async (e, dir, list) => {
-    if (!exportAuth.has(dir)) {
+    if (!exportAuth.has(dir) || !(await exportAllowed(dir))) {
       trace('export-deny-dir ' + String(dir));
       return { ok: false, reason: 'denied' };
     }
@@ -562,7 +708,7 @@ function wireIpc() {
     const denied = [];
     const clean = [];
     for (const it of arr) {
-      if (it && it.src && !picAuth.has(it.src)) {
+      if (it && it.src && (!picAuth.has(it.src) || !(await picAllowed(it.src)))) {
         trace('export-deny-src ' + String(it.src));
         denied.push({ ok: false, name: (it && it.name) || 'image', reason: 'denied' });
         continue;
@@ -639,9 +785,8 @@ function wireIpc() {
     writeLast(typeof dir === 'string' && dir ? dir : null, typeof dir === 'string' && !!dir);
   });
 
-  /* 单个文件移入回收站 + 写删除日志（两条成功分支都要写，撤销才有依据）。
-     rec = { name?, size?, meta? } —— meta 是条目快照，重启后也能把条目还原回图库。 */
-  async function doTrashOne(p, rec) {
+  /* 单个文件移入回收站 + 写删除日志（skipLog=true 时由批量入口合并写一次日志）。 */
+  async function doTrashOne(p, rec, skipLog) {
     if (!p || typeof p !== 'string') return { ok: false, reason: 'bad-path' };
     let size = 0;
     try {
@@ -666,6 +811,11 @@ function wireIpc() {
     const logWarn = (lg) => (lg && lg.ok ? undefined : ('log-write-failed: ' + ((lg && lg.message) || '?')));
     try {
       await shell.trashItem(p);
+      invalidateRbCache(p);
+      invalidateRealCache();
+      if (skipLog) {
+        return { ok: true, mode: 'trash', ts, size, logId: logRec.id, path: p, name: logRec.name, _logRec: logRec };
+      }
       const lg = await trashAdd(logRec);
       return { ok: true, mode: 'trash', ts, size, logId: logRec.id, path: p, name: logRec.name,
         warned: logWarn(lg) };
@@ -680,34 +830,32 @@ function wireIpc() {
       if (!gone) {
         return { ok: false, reason: 'failed', path: p, message: String((err && err.message) || err) };
       }
+      invalidateRbCache(p);
+      invalidateRealCache();
+      if (skipLog) {
+        return { ok: true, mode: 'trash', ts, size, logId: logRec.id, path: p, name: logRec.name,
+          warned: String((err && err.message) || err), _logRec: logRec };
+      }
       const lg = await trashAdd(logRec);
       return { ok: true, mode: 'trash', ts, size, logId: logRec.id, path: p, name: logRec.name,
         warned: String((err && err.message) || err) + (logWarn(lg) ? ' | ' + logWarn(lg) : '') };
     }
   }
 
-  /* 删除单个文件：一律移入系统回收站（可恢复），绝不永久删除。
-     回收站不可用（如网络盘/非 NTFS）时返回失败，由渲染层提示用户，不做静默降级。
-
-     **只删用户打开过的图库里的文件**（picAuth）。理由：这条通道能搬走用户的文件，
-     而路径是渲染层传上来的 —— 与读盘同一套授权，才能保证"能删的"不超过
-     "用户亲手打开过的"。
-     注意 restoreFile / trashPreview **不能**加这道闸：它们要还原/预览的是
-     上一次会话删掉的文件，那时 picAuth 是空的，加了就会把"跨启动撤销"
-     这个核心功能整个废掉 —— 授权范围要跟着"能力方向"走，不能一刀切。 */
+  /* 删除单个文件：一律移入系统回收站（可恢复），绝不永久删除。 */
   ipcMain.handle('vf:deleteFile', async (e, p, rec) => {
     if (!picAuth.has(p) || !(await picAllowed(p))) {
       trace('delete-deny ' + String(p));
       return { ok: false, reason: 'denied', path: p };
     }
-    return doTrashOne(p, rec);
+    return doTrashOne(p, rec, false);
   });
 
-  /* 批量删除：一次 IPC 走完 N 张（避免 N 次往返），逐张独立成败，
-     返回与入参等长的结果数组 —— {ok,mode,ts,size,logId,path,name} | {ok:false,reason,path} */
+  /* 批量删除：一次 IPC 走完 N 张（避免 N 次往返），整批结束后合并写一次 trash-log */
   ipcMain.handle('vf:deleteFiles', async (e, list) => {
     if (!Array.isArray(list) || !list.length) return [];
     const out = [];
+    const newRecs = [];
     for (const it of list.slice(0, 2000)) {
       const p = it && it.path;
       if (!p) { out.push({ ok: false, reason: 'bad-path' }); continue; }
@@ -716,7 +864,20 @@ function wireIpc() {
         out.push({ ok: false, reason: 'denied', path: p });
         continue;
       }
-      out.push(await doTrashOne(p, it && it.rec));
+      const res = await doTrashOne(p, it && it.rec, true);
+      if (res && res.ok) invalidateRealCache();
+      if (res && res._logRec) {
+        newRecs.push(res._logRec);
+        delete res._logRec;
+      }
+      out.push(res);
+    }
+    if (newRecs.length) {
+      const lg = await trashAddMany(newRecs);
+      if (!lg || !lg.ok) {
+        const msg = 'log-write-failed: ' + ((lg && lg.message) || '?');
+        for (const r of out) if (r && r.ok) r.warned = r.warned ? (r.warned + ' | ' + msg) : msg;
+      }
     }
     return out;
   });
@@ -751,15 +912,17 @@ function wireIpc() {
     const logItems = await readTrashLog();
     if (!matchTrashLog(rec, h, logItems)) return { ok: false, reason: 'forbidden', path: p };
     const r = await restoreFromTrash(p, h.size, h.ts);
+    if (r && r.ok) invalidateRealCache();
     if (r && r.ok && rec && rec.id) await trashDrop(rec.id);
     return r;
   });
 
-  /* 批量撤销删除：逐条还原，返回等长结果数组 {ok,path,size?} | {ok:false,reason,path} */
+  /* 批量撤销删除：整批还原结束后合并丢弃日志，避免循环内反复重写 trash-log */
   ipcMain.handle('vf:restoreFiles', async (e, recs) => {
     if (!Array.isArray(recs) || !recs.length) return [];
     const logItems = await readTrashLog();
     const out = [];
+    const dropIds = [];
     for (const rec of recs.slice(0, 2000)) {
       const p = rec && rec.path;
       if (!p) { out.push({ ok: false, reason: 'bad-path' }); continue; }
@@ -767,14 +930,15 @@ function wireIpc() {
       if (!h) { out.push({ ok: false, reason: 'bad-hint', path: p }); continue; }
       if (!matchTrashLog(rec, h, logItems)) { out.push({ ok: false, reason: 'forbidden', path: p }); continue; }
       const r = await restoreFromTrash(p, h.size, h.ts);
-      if (r && r.ok && rec.id) await trashDrop(rec.id);
+      if (r && r.ok) invalidateRealCache();
+      if (r && r.ok && rec.id) dropIds.push(rec.id);
       out.push(Object.assign({ path: p }, r || { ok: false, reason: 'failed' }));
     }
+    if (dropIds.length) await trashDropMany(dropIds);
     return out;
   });
 
-  /* 回收站缩略图：从 $R 文件读回内容（≤6MB）转 dataURL，供回收站视图预览。
-     原文件已被移走，这是唯一能在「回收站」里看到图片样子的途径。 */
+  /* 回收站缩略图：从 $R 文件读回内容（≤6MB）转 dataURL（RAW 走内嵌 JPEG 提取，TIFF 等不支持预览明确返回 unsupported） */
   ipcMain.handle('vf:trashPreview', async (e, rec) => {
     const p = rec && rec.path;
     if (!p) return { ok: false, reason: 'bad-path' };
@@ -786,11 +950,16 @@ function wireIpc() {
     if (!hit) return { ok: false, reason: 'not-found' };
     try {
       const st = await fs.stat(hit.rFile);
-      if (!st.isFile() || st.size > 6 * 1024 * 1024) return { ok: false, reason: 'too-big' };
+      if (!st.isFile()) return { ok: false, reason: 'not-found' };
       const ext = extOf(p);
-      const mime = ext === 'png' ? 'image/png' : ext === 'gif' ? 'image/gif'
-        : ext === 'webp' ? 'image/webp' : ext === 'bmp' ? 'image/bmp'
-          : ext === 'svg' ? 'image/svg+xml' : ext === 'avif' ? 'image/avif' : 'image/jpeg';
+      if (rawLib.isRawExt(ext)) {
+        const preview = await rawLib.extractFilePreview(hit.rFile);
+        if (!preview) return { ok: false, reason: 'unsupported' };
+        return { ok: true, url: 'data:image/jpeg;base64,' + preview.toString('base64') };
+      }
+      if (ext === 'tif' || ext === 'tiff') return { ok: false, reason: 'unsupported' };
+      if (st.size > 6 * 1024 * 1024) return { ok: false, reason: 'too-big' };
+      const mime = PIC_MIME[ext] || 'image/jpeg';
       const buf = await fs.readFile(hit.rFile);
       return { ok: true, url: 'data:' + mime + ';base64,' + buf.toString('base64') };
     } catch (err) {
@@ -798,8 +967,8 @@ function wireIpc() {
     }
   });
 
-  /* 删除日志：跨启动保留，供「最近删除」面板展示与撤销 */
-  ipcMain.handle('vf:trashLog', async () => (await readTrashLog()).slice(0, 60));
+  /* 删除日志：跨启动保留，完整返回最多 TRASH_MAX 条供全屏回收站视图展示 */
+  ipcMain.handle('vf:trashLog', async () => (await readTrashLog()).slice(0, TRASH_MAX));
   ipcMain.handle('vf:trashForget', async (e, id) => { await trashDrop(id); return true; });
   ipcMain.handle('vf:trashClear', async () => { try { await writeTrashLog([]); return true; } catch (e) { return false; } });
 
@@ -1174,6 +1343,7 @@ function wireFrameIpc() {
  * 幂等：重复调用只是再 show/focus 一次。
  */
 function restoreMainAfterFrame() {
+  if (quitting) return;
   if (!mainWin || mainWin.isDestroyed()) return;
   if (!mainWin.isVisible()) mainWin.show();
   mainWin.focus();
@@ -1376,8 +1546,8 @@ function ensureFrameWindow(target) {
    CAP_H 必须与 css 的 --cap-h / .capbar 高度一致，否则浮层配色会和标题栏错位。 */
 const WCO = process.platform === 'win32';
 const CAP_H = 34;
-const CAP_BG = '#f7f5f1';      // 浅色主题的纸色；深色主题由渲染进程再推一次
-const CAP_FG = '#3a372f';      // 浮层三个符号的颜色
+const CAP_BG = '#f5f5f7';      // 与 css/main.css 浅色主题 --paper 一致，避免启动闪烁
+const CAP_FG = '#55555b';      // 浮层三个符号的颜色
 
 /* ---------- 窗口 ---------- */
 function createWindow() {
@@ -1389,7 +1559,7 @@ function createWindow() {
     show: false,
     title: 'Atrium',
     icon: path.join(__dirname, 'icon.ico'),
-    backgroundColor: '#f7f5f1',
+    backgroundColor: '#f5f5f7',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

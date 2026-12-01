@@ -142,6 +142,7 @@
         for (const row of g.rows) sec.appendChild(this._row(row));
         body.appendChild(sec);
       }
+      this._builtSig = this._sig();
       this.sync();
     },
 
@@ -642,7 +643,7 @@
       });
       if (!yes) return;
 
-      await tc.clear();
+      if (tc) await tc.clear();
       if (dc) await dc.clear();
       global.App.toast(`已清除缓存：缩略图 ${nThumb} 条 / 尺寸 ${nDim} 条`);
     },
@@ -874,7 +875,7 @@
        这条不再是靠人记 —— run_all.js 有一条通用不变量断言：
        面板里的每一行都必须 ∈ ALL_KEYS，缺哪个直接报出来。 */
     'showFrame', 'frameSrc', 'frameMs', 'frameFit', 'frameDock', 'frameDisplay',
-    'mode', 'sortKey', 'sortDir', 'pageSize',
+    'mode', 'sidebarOpen', 'sortKey', 'sortDir', 'pageSize',
     'trayOn', 'trayClose', 'hotkeyOn',
   ];
   /* 对外暴露只为回归能锁住它 —— 这个列表是"恢复默认"的重放表，

@@ -106,8 +106,8 @@
   const thumbs = new LRU(THUMB_CAP, disposeURL);   // id -> {url, side}
   const bigs = new LRU(BIG_CAP, disposeURL);       // id -> {url}
   const screens = new LRU(48, disposeURL);         // id -> {url, side, w, h, tw, th, full}（灯箱的"屏幕尺寸代"）
-  // 预热过的 <img> 引用（覆盖 +1 / +2 / -1 等邻近图，防止刚 decode 完就被 GC 回收）
-  const warmImgs = new LRU(12, (im) => { try { if (im) im.src = ''; } catch (e) { /* 忽略 */ } });
+  // 预热过的 <img> 引用（仅当 decode() 真正 resolve 后才置 ready=true）
+  const warmImgs = new LRU(12, (v) => { try { if (v && v.im) v.im.src = ''; } catch (e) { /* 忽略 */ } });
   const pending = new Map();           // id -> Promise<string|null>（缩略图在途）
   /* 屏幕代的在途请求：id -> {side, p}。
      同一张图同尺寸的并发请求必须共用一次解码 —— 否则 ①重复解码抢 CPU；
@@ -263,7 +263,7 @@
   async function screenMake(meta, side, ep, task) {
     const t0 = now();
     const prio = task ? task.prio : 2;
-    const aborted = () => ep !== epoch || (task && task.prio >= 3 && task.pfEp !== prefetchEpoch);
+    const aborted = () => ep !== epoch || (task && task.prio >= 1 && task.pfEp !== prefetchEpoch);
 
     /* 先确认"是不是动图"。只有 png/webp/gif 需要读文件头（几十 KB，
        且结果缓存在 meta.anim 上），JPEG 之类直接跳过。 */
@@ -363,6 +363,7 @@
   const BG_CONC = 2;
   let activeDecodes = 0;
   let activeBg = 0;              // 其中 3 级（后台）占了几个
+  let activeLo = 0;              // 其中 >=2 级（非灯箱前台/邻图）占了几个
   const queue = [];              // { id, prio, seq, resolve }
   let desired = new Set();       // 网格当前可视区 id 集合
   let seqNo = 0;
@@ -380,24 +381,33 @@
     });
   }
   function pump() {
+    const lbOpen = !!(global.Lightbox && global.Lightbox.isOpen && global.Lightbox.isOpen());
     for (;;) {
       if (activeDecodes >= DECODE_CONCURRENCY) return;
       /* 在"此刻允许开工"的任务里挑最急的（同级按先来后到，seq 保证 FIFO 不饿死）：
-         后台额度已满就跳过 3 级 —— 跳过最不紧急的那一级，不会挡住任何更急的活。 */
+         后台额度已满就跳过 3 级；灯箱打开时限制 >=2 级并发，给灯箱主图/邻图预留解码槽。 */
       let best = -1;
       for (let i = 0; i < queue.length; i++) {
         const j = queue[i];
         if (j.prio >= 3 && activeBg >= BG_CONC) continue;
+        if (lbOpen && j.prio >= 2 && activeLo >= BG_CONC) continue;
         const b = best >= 0 ? queue[best] : null;
-        if (!b || j.prio < b.prio || (j.prio === b.prio && j.seq < b.seq)) best = i;
+        if (!b || j.prio < b.prio) {
+          best = i;
+        } else if (j.prio === b.prio) {
+          const jd = desired.has(j.id), bd = desired.has(b.id);
+          if ((jd && !bd) || (jd === bd && j.seq < b.seq)) best = i;
+        }
       }
       if (best < 0) return;
       const job = queue.splice(best, 1)[0];
       activeDecodes++;
       if (job.prio >= 3) activeBg++;
+      if (job.prio >= 2) activeLo++;
       job.resolve(() => {
         activeDecodes--;
         if (job.prio >= 3) activeBg--;
+        if (job.prio >= 2) activeLo--;
         pump();
       });
     }
@@ -498,7 +508,7 @@
   }
 
   async function loadImageEl(meta) {
-    let url = elURL(meta);
+    let url = null;
     let tempBlob = false;
     if (meta.file && global.Util && Util.isRawExt && Util.isRawExt(meta.name)) {
       const hit = bigs.get(meta.id);
@@ -510,6 +520,8 @@
         url = global.URL.createObjectURL(b);
         tempBlob = true;
       }
+    } else {
+      url = elURL(meta);
     }
     return new Promise((resolve, reject) => {
       if (!url) { reject(new Error('decode-fail')); return; }
@@ -537,8 +549,8 @@
     try {
       if (shouldAbort && shouldAbort()) return null;
       stats.decodes++;
-      const mime = alphaMime(meta);
-      const q = mime === 'image/jpeg' ? 0.85 : mime === 'image/webp' ? 0.88 : undefined;
+      let mime = alphaMime(meta);
+      let q = mime === 'image/jpeg' ? 0.85 : mime === 'image/webp' ? (side >= 960 ? 0.78 : 0.88) : undefined;
 
       // 先要知道原图尺寸才能算准降采样目标。优先用缓存/已知的，
       // 没有再花几十 KB 顺序读一次文件头（比解一张大图便宜太多）。
@@ -555,6 +567,22 @@
       readMs = msSince(tr);
       if (shouldAbort && shouldAbort()) return null;
 
+      /* 屏幕代理且候选编码为 WebP 时，先读头部判是否确定无透明通道；
+         不透明 PNG/WebP 改走高速 JPEG，避开 Chromium 软件 WebP 编码开销。 */
+      let headBuf = null;
+      if (src && src.slice) {
+        const needOrient = !(typeof meta.orient === 'number' && meta.orient) && global.Util && Util.exifOrientation;
+        const needAlpha = side >= 960 && mime === 'image/webp' && global.Util && Util.hasNoAlpha;
+        if (needOrient || needAlpha) {
+          try { headBuf = await src.slice(0, 65536).arrayBuffer(); } catch (e) { headBuf = null; }
+          if (shouldAbort && shouldAbort()) return null;
+          if (needAlpha && headBuf && Util.hasNoAlpha(headBuf)) {
+            mime = 'image/jpeg';
+            q = 0.85;
+          }
+        }
+      }
+
       /* EXIF 方向：`tw/th` 可能是**文件里存的**宽高，而 Orientation 5..8
          的照片（手机竖拍）显示时宽高互换。createImageBitmap 传了
          imageOrientation:'from-image'，解码结果是转正后的竖图，
@@ -568,10 +596,9 @@
          优先用 meta.orient（Loader 读文件头时顺手记的），没有再自己从 blob 头认。 */
       if (src) {
         let o = (typeof meta.orient === 'number') ? meta.orient : 0;
-        if (!o && global.Util && Util.exifOrientation && src.slice) {
+        if (!o && global.Util && Util.exifOrientation && headBuf) {
           try {
-            const head = await src.slice(0, 65536).arrayBuffer();
-            o = Util.exifOrientation(head);
+            o = Util.exifOrientation(headBuf);
             if (o) meta.orient = o;
           } catch (e) { o = 0; }
         }
@@ -709,16 +736,16 @@
       }
     },
 
-    /** 原图 URL（Lightbox / 单列大图共用缓存；preferScreen 时复用灯箱屏幕缓存里的 full 记录） */
+    /** 原图 URL（Lightbox / 单列大图共用缓存；preferScreen 时优先复用灯箱屏幕缓存里的 full 记录） */
     bigURL(meta, preferScreen) {
       if (!meta || meta.bad) return null;
-      const hit = bigs.get(meta.id);
-      if (hit) return hit.url;
-      if (meta.file && global.Util && Util.isRawExt && Util.isRawExt(meta.name)) return null;
       if (preferScreen) {
         const scr = screens.get(meta.id);
         if (scr && scr.full && scr.url) return scr.url;
       }
+      const hit = bigs.get(meta.id);
+      if (hit) return hit.url;
+      if (meta.file && global.Util && Util.isRawExt && Util.isRawExt(meta.name)) return null;
       const url = elURL(meta); // File → blob URL；原生条目 → vf:// 磁盘流
       if (!url) return null;
       bigs.set(meta.id, { url });
@@ -837,14 +864,20 @@
           if (ep !== epoch || pfEp !== prefetchEpoch) { stats.screenDropped++; return null; }
           if (!meta || meta.bad) return null;
           return screenURL(meta, cssW, prio).then((rec) => {
-            // 对预取到的图片做一次轻量 Image.decode() 预热并保留引用，停顿几秒后切换（含 +1/+2/-1）也能直接命中
+            // 对预取到的图片做一次轻量 Image.decode() 预热；仅在 decode() 真正完成后才标 ready=true
             if (ep === epoch && pfEp === prefetchEpoch && rec && rec.url && typeof global.Image === 'function') {
-              if (!warmImgs.get(rec.url)) {
+              const prevWarm = warmImgs.get(rec.url);
+              if (!prevWarm) {
                 try {
                   const im = new global.Image();
+                  const entry = { im, ready: false };
                   im.src = rec.url;
-                  warmImgs.set(rec.url, im);
-                  if (typeof im.decode === 'function') im.decode().catch(() => {});
+                  warmImgs.set(rec.url, entry);
+                  if (typeof im.decode === 'function') {
+                    im.decode().then(() => { entry.ready = true; }, () => {});
+                  } else {
+                    im.onload = () => { entry.ready = true; };
+                  }
                 } catch (e) { /* 忽略 */ }
               }
             }
@@ -871,8 +904,12 @@
     /** 网格把当前可视区条目 id 报进来 → 解码槽优先服务这些图 */
     setDesired,
 
-    /** 查询某 URL 是否已在 warmImgs 预解码队列中 */
-    isWarm: (url) => !!url && warmImgs.has(url),
+    /** 查询某 URL 是否已在 warmImgs 中完成预解码 */
+    isWarm: (url) => {
+      if (!url) return false;
+      const v = warmImgs.get(url);
+      return !!(v && v.ready);
+    },
 
     /** 性能计数（探针用） */
     stats: () => Object.assign({}, stats, { screensSize: screens.map.size, screensCap: screens.cap }),
@@ -880,7 +917,7 @@
 
     releaseBig(id) {
       const v = bigs.get(id);
-      if (v) { bigs.map.delete(id); if (v.url) global.URL.revokeObjectURL(v.url); }
+      if (v) { bigs.map.delete(id); if (v.url) revoke(v.url); }
     },
 
     /** 彻底丢弃某个条目的缩略图/原图缓存（文件被删除后调用） */

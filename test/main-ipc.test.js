@@ -246,6 +246,18 @@ A.ok('app.js: lightboxContext 先执行 runCtx 再清空 ctxTarget',
   'lightboxContext 不能在 runCtx(cmd) 之前清空 ctxTarget'
 );
 
+/* ---------- vf:exportFiles ---------- */
+
+const exportFilesBlock = handlerBlock('vf:exportFiles');
+A.ok('exportFiles: 校验目标目录 exportAllowed',
+  /exportAllowed\(dir\)/.test(exportFilesBlock),
+  'exportFiles 必须校验 exportAllowed(dir)'
+);
+A.ok('exportFiles: 校验源文件 picAllowed',
+  /picAllowed\(it\.src\)/.test(exportFilesBlock),
+  'exportFiles 必须校验 picAllowed(it.src)'
+);
+
 /* ---------- 汇总 ---------- */
 const ok = A.finish('main.js IPC 安全接线断言');
 process.exit(ok ? 0 : 1);
