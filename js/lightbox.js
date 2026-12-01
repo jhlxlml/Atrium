@@ -202,7 +202,20 @@
       this.rot = State.rotationOf ? State.rotationOf(meta) : 0;   // P1-4：先取回该图的旋转
       this.el.hidden = false;
       this.el.setAttribute('aria-hidden', 'false');
-      document.body.classList.add('lb-open');
+      if (this._lbSettleT) { clearTimeout(this._lbSettleT); this._lbSettleT = 0; }
+      if (global.document && document.body) {
+        document.body.classList.remove('lb-settled');
+        document.body.classList.add('lb-open');
+        const settleDelay = (Util && Util.reducedMotion && Util.reducedMotion()) ? 0 : 240;
+        if (settleDelay === 0) {
+          document.body.classList.add('lb-settled');
+        } else {
+          this._lbSettleT = setTimeout(() => {
+            this._lbSettleT = 0;
+            if (this.openFlag && document.body) document.body.classList.add('lb-settled');
+          }, settleDelay);
+        }
+      }
       // 设置项：打开大图时是否自动展开缩略图条 / 信息面板
       if (this.autoStrip !== undefined) this.stripOn = !!this.autoStrip;
       this.strip.hidden = !this.stripOn;
@@ -243,6 +256,8 @@
       if (this._preT) { clearTimeout(this._preT); this._preT = 0; }
       if (this._spinT) { clearTimeout(this._spinT); this._spinT = 0; }
       if (this._settleT) { clearTimeout(this._settleT); this._settleT = 0; }
+      if (this._holdThumbT) { clearTimeout(this._holdThumbT); this._holdThumbT = 0; }
+      if (this._lbSettleT) { clearTimeout(this._lbSettleT); this._lbSettleT = 0; }
       if (this._stripT) { clearTimeout(this._stripT); this._stripT = 0; }
       this._stripGen = (this._stripGen || 0) + 1;   // 旧世代的在途结果作废
       this._stripBusy = 0;
@@ -274,15 +289,17 @@
 
     _hide() {
       if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+      if (this._lbSettleT) { clearTimeout(this._lbSettleT); this._lbSettleT = 0; }
       this._overUi = false;
       this._lastPt = null;
+      // 先恢复背景可见性再释放焦点陷阱，确保 A11y.trap 把焦点还给可见的原触发瓦片
+      if (global.document && document.body) document.body.classList.remove('lb-settled', 'lb-open');
       // 解陷阱必须在隐藏之前：拦截器挂在 document 上，漏解会让 Tab 一直被圈住。
       // 而且"关闭还原焦点"的判断依赖此刻容器状态，顺序反过来会走错分支。
       if (this._releaseTrap) { this._releaseTrap(); this._releaseTrap = null; }
       this.el.classList.remove('lb-immersive', 'fs-idle', 'fs-top', 'fs-left', 'fs-right', 'fs-bottom');
       this.el.hidden = true;
       this.el.setAttribute('aria-hidden', 'true');
-      document.body.classList.remove('lb-open');
       if (this.onClose) {
         const changed = this.meta !== this.openedMeta;
         this.onClose(changed ? this.meta : null);
@@ -410,10 +427,14 @@
       // 双缓冲保留上一帧：把上一张快照复制到底层 holdImg（带它自己的 transform），
       // 主 img 立即摘除 .ld/.anim 并清空，等新图加载、同步算好居中 transform 且 decode() 完成后再同时显形与撤底帧。
       // 既消除未命中缓存时的黑闪/等待感，又彻底杜绝沿用旧 transform 导致的偏位跳变。
+      const cssW = this._needPx(meta);
+      const peek = (!meta.bad && global.Thumbs && Thumbs.screenPeek) ? Thumbs.screenPeek(meta, cssW) : null;
+      const isWarm = !!(peek && peek.url && global.Thumbs && Thumbs.isWarm && Thumbs.isWarm(peek.url));
       const prevUrl = this._pinnedURL || this.img.getAttribute('src');
       const imgReady = this.img.classList.contains('ld') && !!prevUrl;
       const keepExistingHold = !imgReady && !!(this.holdImg && this.holdImg.classList.contains('ld') && this._holdPinnedURL);
-      const canHold = !fast && (Math.abs(this.scale - this.base) < 0.002 || Math.abs(this.scale - 1) < 0.002) && !this._fadeIn
+      // 已在 warmImgs 预解码的命中图微秒级可出帧，跳过 holdImg 双图层拷贝与销毁，减少软件合成负担
+      const canHold = !fast && !isWarm && (Math.abs(this.scale - this.base) < 0.002 || Math.abs(this.scale - 1) < 0.002) && !this._fadeIn
         && (imgReady || keepExistingHold);
       if (canHold && this.holdImg) {
         if (imgReady) {
@@ -433,14 +454,12 @@
         this._clearHold();
       }
       this.img.classList.remove('ld', 'anim');
-      this.img.removeAttribute('src');
+      if (!isWarm) this.img.removeAttribute('src');
       this.img.classList.toggle('fadein', !!this._fadeIn);
       this._fadeIn = false;
       this.errBox.hidden = true;
-      const cssW = this._needPx(meta);
-      const peek = (!meta.bad && global.Thumbs && Thumbs.screenPeek) ? Thumbs.screenPeek(meta, cssW) : null;
       if (this._spinT) { clearTimeout(this._spinT); this._spinT = 0; }
-      if (canHold) {
+      if (canHold || peek) {
         // 缓存未命中时尽早（80ms）给出加载反馈，避免长时间停在旧画面让人感觉卡顿；命中缓存延后 250ms 防闪烁
         this._spinT = setTimeout(() => {
           this._spinT = 0;
@@ -451,6 +470,7 @@
       }
       if (this._preT) { clearTimeout(this._preT); this._preT = 0; }
       if (this._settleT) { clearTimeout(this._settleT); this._settleT = 0; }
+      if (this._holdThumbT) { clearTimeout(this._holdThumbT); this._holdThumbT = 0; }
       // 翻页时作废尚未开工的旧预取，避免在途任务占住 screenChain 拖慢当前张与新邻张（不清理 warmImgs，让刚预热完的下一张可立即命中）
       if (global.Thumbs && global.Thumbs.cancelPrefetch) global.Thumbs.cancelPrefetch(false);
       this._updateStripSel();
@@ -479,7 +499,7 @@
 
       const start = (rec) => {
         if (!still()) return;
-        const url = (rec && rec.url) || Thumbs.bigURL(meta);
+        const url = (rec && rec.url) || Thumbs.bigURL(meta, true);
         if (!url && meta.file && global.Util && Util.isRawExt && Util.isRawExt(meta.name) && Thumbs.bigURLAsync) {
           Thumbs.bigURLAsync(meta).then((u) => {
             if (!still()) return;
@@ -509,13 +529,13 @@
             this.spin.classList.add('hide');
             this.img.classList.add('ld');
             this._clearHold();
-            /* 占位小图（连翻过渡）不为它预取相邻图；真图解码上屏 120ms（>100ms 连翻判定阈值）
-               后触发定向预取，既不在按住方向键时抢 CPU，也能在手动连点翻页前备好后续图片。 */
+            /* 占位小图（连翻过渡）不为它预取相邻图；真图解码上屏 55ms 后（或刚结束连翻取 120ms）
+               触发定向预取，加快慢图序列切换下的下一张准备速度，同时不抢按住方向键连翻时的 CPU。 */
             if (!rec || !rec.thumb) {
               this._preT = setTimeout(() => {
                 this._preT = 0;
                 if (still()) this._preloadNeighbors();
-              }, 120);
+              }, fast ? 120 : 55);
             }
           };
           if (typeof this.img.decode === 'function') {
@@ -572,7 +592,9 @@
            全是白干，而 miss 期间屏幕什么也没变 —— 这正是"快速切换很慢"的直接来源。
            现在没命中就退回原图：小图（≤2MP）解原图只要 10–20ms，比现场生成缩略图
            更快，画面还更清晰（不再是一张糊的 320px）。 */
-        const peekThumb = Thumbs.thumbPeek ? Thumbs.thumbPeek(meta, 148) : null;
+        const peekThumb = Thumbs.thumbPeek
+          ? (Thumbs.thumbPeek(meta, 148) || (Thumbs.thumbPeekBest && Thumbs.thumbPeekBest(meta)))
+          : null;
         /* 小图**不铺缩略图**，直接解原图。
            这是 v1.20.8 针对"Downloads 里都是小图却还嫌慢"改的：
            铺缩略图的代价不是解码，而是**用户看到的是"先糊、140ms 后才清晰"**——
@@ -601,7 +623,19 @@
           start(Thumbs.screenPeek ? Thumbs.screenPeek(meta, cssW) : null);
         }, 140);
       } else {
-        // 若上一轮预取已经开始生成当前图的代，直接提权等待它完成，避免丢弃已解码工作并发起重复原图解码
+        // 慢图未命中屏幕代：超过阈值（或大尺寸/RAW/HEIC）优先铺当前图的内存缩略图到 holdImg 垫底，
+        // 避免长时间定格在上一张或转圈；同时若上一轮预取已启动 screenMake 则直接提权复用
+        const mp = (meta.w > 0 && meta.h > 0) ? (meta.w * meta.h) : 0;
+        const isRaw = !!(global.Util && Util.isRawExt && Util.isRawExt(meta.name));
+        const isSlow = (mp > 4e6) || ((meta.size || 0) > 4 * 1024 * 1024) || !!meta.heic || isRaw;
+        const bestThumb = (global.Thumbs && Thumbs.thumbPeekBest) ? Thumbs.thumbPeekBest(meta) : null;
+        if (bestThumb && this.holdImg && T) {
+          this._holdThumbT = setTimeout(() => {
+            this._holdThumbT = 0;
+            if (!still() || this.img.classList.contains('ld')) return;
+            this._showHoldThumb(meta, bestThumb, still);
+          }, isSlow ? 0 : 50);
+        }
         const inflight = Thumbs.screenInflight ? Thumbs.screenInflight(meta, cssW) : null;
         if (inflight) {
           inflight.then((rec) => { if (still()) start(rec); });
@@ -642,7 +676,9 @@
      */
     /** 清空双缓冲垫底旧帧并释放其 URL 钉住计数 */
     _clearHold() {
+      if (this._holdThumbT) { clearTimeout(this._holdThumbT); this._holdThumbT = 0; }
       if (this.holdImg) {
+        this.holdImg.onload = null;
         this.holdImg.classList.remove('ld');
         this.holdImg.removeAttribute('src');
         this.holdImg.style.transform = '';
@@ -651,6 +687,46 @@
         global.Thumbs.unpinURL(this._holdPinnedURL);
       }
       this._holdPinnedURL = null;
+    },
+
+    /** 慢图加载等待期间，用目标图已缓存的内存缩略图替代旧帧垫底并居中适配 */
+    _showHoldThumb(meta, thumbUrl, still) {
+      if (!this.holdImg || !thumbUrl || !still || !still()) return;
+      const hi = this.holdImg;
+      if (this._holdPinnedURL && this._holdPinnedURL !== thumbUrl && global.Thumbs && global.Thumbs.unpinURL) {
+        global.Thumbs.unpinURL(this._holdPinnedURL);
+      }
+      this._holdPinnedURL = thumbUrl;
+      if (global.Thumbs && global.Thumbs.pinURL) global.Thumbs.pinURL(thumbUrl);
+      const applyFit = () => {
+        if (!still() || this.img.classList.contains('ld')) return;
+        const cw = hi.naturalWidth || (meta.w > 0 ? meta.w : 0);
+        const ch = hi.naturalHeight || (meta.h > 0 ? meta.h : 0);
+        if (!cw || !ch) return;
+        const b = T.fitScale({
+          baseW: cw, baseH: ch, rot: this.rot,
+          availW: this.availW(), availH: this.availH(),
+          min: 0.05, max: MAX_FIT,
+        });
+        const g = this._stageGeom();
+        const r = T.computeTransform({
+          baseW: cw, baseH: ch, scale: b, rot: this.rot,
+          tx: 0, ty: 0, stageCx: g.x, stageCy: g.y,
+          originX: g.left, originY: g.top,
+        });
+        hi.style.width = 'auto';
+        hi.style.height = 'auto';
+        hi.style.transform = r.transform;
+        hi.classList.add('ld');
+        if (this._spinT) { clearTimeout(this._spinT); this._spinT = 0; }
+        this.spin.classList.add('hide');
+      };
+      hi.onload = applyFit;
+      if (hi.getAttribute('src') !== thumbUrl) {
+        hi.classList.remove('ld');
+        hi.src = thumbUrl;
+      }
+      if (hi.complete && hi.naturalWidth > 0) applyFit();
     },
 
     _setSrc(url) {
@@ -723,7 +799,7 @@
         };
         this._setSrc(url);
       };
-      const url = Thumbs.bigURL(meta);
+      const url = Thumbs.bigURL(meta, true);
       if (url) { this._upgrading = true; runWith(url); return; }
       if (meta.file && global.Util && Util.isRawExt && Util.isRawExt(meta.name) && Thumbs.bigURLAsync) {
         this._upgrading = true;
@@ -862,6 +938,15 @@
       // 3) 沿浏览方向超前预取再下一张（+2），连续手动点击翻页时可直接命中
       if (n > 2 && m2 && i2 !== this.i && i2 !== i1 && i2 !== iPrev) {
         Thumbs.preloadScreen(m2, this._needPx(m2), false);
+      }
+      // 4) 若当前张本身是大图/慢图且尚未缓存屏幕代，在后台补建（供跳回或跨步回翻时瞬时命中）
+      const cur = this.meta;
+      if (cur && !cur.bad && Thumbs.screenPeek) {
+        const mpCur = (cur.w > 0 && cur.h > 0) ? (cur.w * cur.h) : 0;
+        if (mpCur > 4e6 || (cur.size || 0) > 4 * 1024 * 1024) {
+          const wCur = this._needPx(cur);
+          if (!Thumbs.screenPeek(cur, wCur)) Thumbs.preloadScreen(cur, wCur, false);
+        }
       }
     },
 
@@ -1020,7 +1105,7 @@
       const T = global.Thumbs;
       const cssW = this._needPx(meta);
       const rec = (!meta.bad && T && T.screenPeek) ? T.screenPeek(meta, cssW) : null;
-      const url = (rec && rec.url) || (T && T.bigURL ? T.bigURL(meta) : '');
+      const url = (rec && rec.url) || (T && T.bigURL ? T.bigURL(meta, true) : '');
       const applyUrl = (u) => {
         if (!u || !this.compareOn || this.cmpMeta !== meta) return;
         if (this._cmpPinnedURL && this._cmpPinnedURL !== u && T && T.unpinURL) T.unpinURL(this._cmpPinnedURL);
@@ -1377,6 +1462,7 @@
       const on = State.toggleFav(this.meta.id);
       this.favBtn.classList.toggle('is-fav', on);
       this.favBtn.innerHTML = Util.icon(on ? 'i-star-fill' : 'i-star');
+      this.favBtn.setAttribute('aria-pressed', String(on));
       if (this.compareOn && this.cmpMeta === this.meta) this._syncCompareFav();
       this._updateStripSel();
       this._checkStripEnd();

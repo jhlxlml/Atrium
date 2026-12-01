@@ -886,29 +886,37 @@
         clearHide();
         if (!bar.hidden) bar.classList.add('is-shown');
       };
-      // 立即隐藏：除非鼠标仍停在底栏上，或页面处于“真实底部”（常显区）
+      // 立即隐藏：未显示时不重复触发底栏/布局探测；显示中时若仍悬停或位于真实底部则保持
       const hide = () => {
         clearHide();
+        if (!bar.classList.contains('is-shown')) return;
         if (bar.matches(':hover')) return;
         if (this._atRealBottom()) return;
         bar.classList.remove('is-shown');
       };
 
-      // 鼠标靠近屏幕底部（热区 30px 内）→ 显示；离开该区域 → 立即隐藏
+      // 鼠标靠近屏幕底部（热区 30px 内）→ 显示；离开该区域 → 收起（按 rAF 节流）
+      let lastClientY = -1;
+      const onMoveFrame = Util.rafThrottle(() => {
+        if (bar.hidden || lastClientY < 0) return;
+        if (lastClientY >= global.innerHeight - 30) show();
+        else if (bar.classList.contains('is-shown')) hide();
+      });
       global.addEventListener('mousemove', (e) => {
         if (bar.hidden) return;
-        if (e.clientY >= global.innerHeight - 30) show();
-        else if (bar.classList.contains('is-shown')) hide();
+        lastClientY = e.clientY;
+        onMoveFrame();
       }, { passive: true });
       bar.addEventListener('mouseenter', show);
       bar.addEventListener('mouseleave', hide);
 
-      // 页面滚动：滚到“真实底部”常显，否则立即收起
-      global.addEventListener('scroll', () => {
+      // 页面滚动：滚到“真实底部”常显，否则立即收起（按 rAF 合批，避免高频读取 scrollHeight 抖动布局）
+      const onScrollFrame = Util.rafThrottle(() => {
         if (bar.hidden) return;
         if (this._atRealBottom()) show();
-        else if (!bar.matches(':hover')) hide();
-      }, { passive: true });
+        else hide();
+      });
+      global.addEventListener('scroll', onScrollFrame, { passive: true });
 
       // 窗口尺寸变化（含最大化/还原）后重新判断，避免状态残留
       global.addEventListener('resize', () => {

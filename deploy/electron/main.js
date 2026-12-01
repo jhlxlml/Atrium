@@ -299,47 +299,52 @@ const collator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: '
 
 async function listImages(root) {
   const files = [];
-  const items = [{ kind: 'dir', d: root, rel: '' }];
-  await runPool(files, items);
+  const dirs = [{ d: root, rel: '' }];
+  await runPool(files, dirs);
   files.sort((a, b) => collator.compare(a.rel, b.rel));
   return files;
 }
 
-function runPool(files, items) {
+function runPool(files, dirs) {
   return new Promise((resolve) => {
     let i = 0, act = 0, settled = false;
     const tick = () => {
       if (settled) return;
-      while (act < 24 && i < items.length) {
-        const it = items[i++];
+      while (act < 12 && i < dirs.length) {
+        const it = dirs[i++];
         act++;
         Promise.resolve()
-          .then(() => scanOne(it, items, files))
+          .then(() => scanDir(it, dirs, files))
           .catch(() => {})
           .finally(() => { act--; tick(); });
       }
-      if (act === 0 && i >= items.length && !settled) { settled = true; resolve(); }
+      if (act === 0 && i >= dirs.length && !settled) { settled = true; resolve(); }
     };
     tick();
   });
 }
 
-async function scanOne(it, items, files) {
-  if (it.kind === 'file') {
-    try {
-      const st = await fs.stat(it.d);
-      files.push({ name: it.name, rel: it.rel, path: it.d, size: st.size, mtime: Math.round(st.mtimeMs) });
-    } catch (e) { /* 单个文件失败跳过 */ }
-    return;
-  }
+async function scanDir(it, dirs, files) {
   let ents = [];
   try { ents = await fs.readdir(it.d, { withFileTypes: true }); } catch (e) { return; }
+  const imgs = [];
   for (const en of ents) {
     if (en.isDirectory()) {
-      items.push({ kind: 'dir', d: path.join(it.d, en.name), rel: it.rel + en.name + '/' });
+      dirs.push({ d: path.join(it.d, en.name), rel: it.rel + en.name + '/' });
     } else if (en.isFile() && IMG_EXT.has(extOf(en.name))) {
-      items.push({ kind: 'file', d: path.join(it.d, en.name), rel: it.rel + en.name, name: en.name });
+      imgs.push({ name: en.name, rel: it.rel + en.name, d: path.join(it.d, en.name) });
     }
+  }
+  const STAT_BATCH = 24;
+  for (let k = 0; k < imgs.length; k += STAT_BATCH) {
+    const batch = imgs.slice(k, k + STAT_BATCH);
+    const res = await Promise.all(batch.map(async (f) => {
+      try {
+        const st = await fs.stat(f.d);
+        return { name: f.name, rel: f.rel, path: f.d, size: st.size, mtime: Math.round(st.mtimeMs) };
+      } catch (e) { return null; }
+    }));
+    for (const r of res) if (r) files.push(r);
   }
 }
 
@@ -442,7 +447,7 @@ async function handleVf(req) {
           headers: {
             'Content-Type': 'image/jpeg',
             'Access-Control-Allow-Origin': 'vf://app',
-            'Cache-Control': u.searchParams.has('v') ? 'private, max-age=120' : 'no-store',
+            'Cache-Control': u.searchParams.has('v') ? 'private, max-age=600' : 'no-store',
           },
         });
       }
@@ -454,7 +459,7 @@ async function handleVf(req) {
       const h = new Headers(resp.headers);
       h.set('Access-Control-Allow-Origin', 'vf://app');
       // 带 ?v=size_mtime 版本戳的请求允许短期私有缓存，让回翻与预热可直接命中；无版本戳保持 no-store
-      h.set('Cache-Control', u.searchParams.has('v') ? 'private, max-age=120' : 'no-store');
+      h.set('Cache-Control', u.searchParams.has('v') ? 'private, max-age=600' : 'no-store');
       return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
     }
     return new Response('unknown host', { status: 404 });

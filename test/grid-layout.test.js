@@ -313,6 +313,54 @@ function mockItemsVar(ratios) {
   A.eq('G8 最后张 x', Grid.positions[499].x, lastCol * (cell + 4));
 })();
 
+/* ---------- G9: Grid._toggleFav 同步 Lightbox .is-fav ---------- */
+
+(function testG9FavSync() {
+  const m = { id: 'fav-sync-1', name: 'f.jpg' };
+  let pressed = null;
+  const clsFav = new Set();
+  const clsCmp = new Set();
+  const prevLB = globalThis.Lightbox;
+  const prevToggleFav = globalThis.State.toggleFav;
+  const prevIsFav = globalThis.State.isFav;
+  let favState = false;
+  globalThis.State.toggleFav = () => { favState = !favState; return favState; };
+  globalThis.State.isFav = () => favState;
+
+  let syncCmpCalls = 0;
+  let stripCalls = 0;
+  globalThis.Lightbox = {
+    openFlag: true,
+    meta: m,
+    compareOn: true,
+    cmpMeta: m,
+    favBtn: {
+      innerHTML: '',
+      classList: {
+        toggle(k, on) { if (on) clsFav.add(k); else clsFav.delete(k); },
+      },
+      setAttribute(k, v) { if (k === 'aria-pressed') pressed = v; },
+    },
+    _syncCompareFav() { syncCmpCalls++; clsCmp.add('synced'); },
+    _updateStripSel() { stripCalls++; },
+  };
+  try {
+    Grid._toggleFav(m);
+    A.ok('G9 灯箱按钮切换 is-fav 而非 is-on', clsFav.has('is-fav') && !clsFav.has('is-on'));
+    A.eq('G9 灯箱按钮 aria-pressed=true', pressed, 'true');
+    A.eq('G9 对比模式同步 _syncCompareFav', syncCmpCalls, 1);
+    A.eq('G9 同步更新条带星标', stripCalls, 1);
+
+    Grid._toggleFav(m);
+    A.ok('G9 再次点击移除 is-fav', !clsFav.has('is-fav'));
+    A.eq('G9 灯箱按钮 aria-pressed=false', pressed, 'false');
+  } finally {
+    globalThis.Lightbox = prevLB;
+    globalThis.State.toggleFav = prevToggleFav;
+    globalThis.State.isFav = prevIsFav;
+  }
+})();
+
 /* ---------- 汇总 ---------- */
 const ok = A.finish('grid.js 布局算法');
 process.exit(ok ? 0 : 1);

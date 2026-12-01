@@ -41,6 +41,7 @@
     totalH: 0, N: 0, prune: false, vi0: 0, vi1: 0,
 
     els: new Map(),        // idx -> element
+    _pool: [],             // 已滑出可视区的瓦片 DOM 复用池（避免高频滚动重建/GC）
     positions: [],         // idx -> {x,y,w,h}
     needCreate: [],
     rafId: 0,
@@ -209,10 +210,18 @@
     /* ---------- 收藏（网格内直接操作，无需进大图） ---------- */
     _toggleFav(meta) {
       const on = State.toggleFav(meta.id);   // 会广播 favorite-changed，由 _onFavChanged 统一重绘
-      // 若正开着灯箱且显示的就是这张，同步灯箱按钮
-      if (global.Lightbox && global.Lightbox.openFlag && global.Lightbox.meta === meta) {
-        global.Lightbox.favBtn.classList.toggle('is-on', on);
-        global.Lightbox.favBtn.innerHTML = Util.icon(on ? 'i-star-fill' : 'i-star');
+      // 若正开着灯箱且显示的就是这张或对比参考图，同步灯箱按钮与缩略条标记
+      const lb = global.Lightbox;
+      if (lb && lb.openFlag) {
+        if (lb.meta === meta && lb.favBtn) {
+          lb.favBtn.classList.toggle('is-fav', on);
+          lb.favBtn.innerHTML = Util.icon(on ? 'i-star-fill' : 'i-star');
+          lb.favBtn.setAttribute('aria-pressed', String(on));
+        }
+        if (lb.compareOn && lb.cmpMeta === meta && lb._syncCompareFav) {
+          lb._syncCompareFav();
+        }
+        if (lb._updateStripSel) lb._updateStripSel();
       }
     },
 
@@ -224,7 +233,10 @@
         if (el._item === meta && el._fav) {
           el._fav.classList.toggle('is-on', on);
           el._fav.setAttribute('aria-pressed', String(on));
-          el._fav.innerHTML = Util.icon(on ? 'i-star-fill' : 'i-star');
+          if (el._favOn !== on) {
+            el._fav.innerHTML = Util.icon(on ? 'i-star-fill' : 'i-star');
+            el._favOn = on;
+          }
           break;
         }
       }
@@ -362,6 +374,9 @@
       this.N = N;
 
       if (resetTop) {
+        if (this.els.size) {
+          for (const [, el] of this.els) this._releaseTile(el);
+        }
         this.els.clear();
         if (this.inner) {
           this.inner.textContent = '';
@@ -379,15 +394,12 @@
 
       this.prune = N > (mode === 'single' ? SINGLE_PRUNE_AT : PRUNE_AT);
 
-      // 更新既有瓦片位置
-      for (const [i, el] of this.els) this._place(i, el);
-
       if (resetTop) {
         if (mode === 'single' && N) this._alignIndex(0);
         else global.scrollTo(0, 0);
       }
       this.sync();
-      this._replaceExisting();          // 几何已重算：已存在的瓦片也要跟着挪位/换朝向
+      if (!resetTop) this._replaceExisting(); // 几何已重算：保留下来的瓦片统一重定位一次
       if (mode !== 'single') this._upgradeThumbs();
     },
 
@@ -679,10 +691,30 @@
     _reconcile() {
       const { vi0, vi1, els } = this;
       for (const [i, el] of els) {
-        if (i < vi0 || i >= vi1) { el.remove(); els.delete(i); }
+        if (i < vi0 || i >= vi1) { this._releaseTile(el); els.delete(i); }
       }
       this.needCreate = [];
       for (let i = vi0; i < vi1; i++) if (!els.has(i)) this.needCreate.push(i);
+    },
+
+    /** 回收离开可视区的瓦片节点到池中，重置异步状态避免旧回调错写 */
+    _releaseTile(el) {
+      if (!el) return;
+      el._item = null;
+      el._job = 0;
+      el._bigTried = false;
+      el._thUpgrading = false;
+      el._thumbCss = 0;
+      el.style.outline = '';
+      el.style.outlineOffset = '';
+      if (el._img) {
+        el._img.onload = null;
+        el._img.onerror = null;
+        el._img.classList.remove('ld');
+        el._img.removeAttribute('src');
+      }
+      el.remove();
+      if (this._pool.length < 120) this._pool.push(el);
     },
 
     _schedule() {
@@ -698,42 +730,15 @@
     },
 
     /* ---------- 瓦片 ---------- */
-    _createTile(i) {
-      const meta = this.items[i];
-      if (!meta || this.els.has(i)) return;
-      const p = this.positions[i];
-      if (!p) return;
-
+    _allocTile() {
+      const pooled = this._pool.pop();
+      if (pooled) return pooled;
       const el = document.createElement('figure');
-      el.className = 'tile' + (this.mode === 'single' ? ' single-tile' : ' g')
-        + (this.sel.has(meta) ? ' is-sel' : '');
       el.setAttribute('role', 'button');
       el.setAttribute('tabindex', '0');
-      el.setAttribute('aria-pressed', String(this.sel.has(meta)));
-      el.setAttribute('aria-label', '查看 ' + meta.name);
-      el._item = meta;
-      el._job = this._token;
 
       const ph = document.createElement('div');
       ph.className = 'tile-ph';
-
-      if (meta.bad) {
-        el.classList.add('err');
-        const ic = document.createElement('span');
-        ic.className = 'tile-err-ic';
-        ic.innerHTML = Util.icon('i-eye');
-        ph.appendChild(ic);
-      } else {
-        const img = document.createElement('img');
-        img.alt = meta.name;
-        img.decoding = 'async';
-        img.draggable = false;
-        el._img = img;
-        ph.appendChild(img);          // img 在前，sheen 在后：利于 CSS 兄弟选择器
-        const sheen = document.createElement('div');
-        sheen.className = 'ph-sheen';
-        ph.appendChild(sheen);
-      }
       el.appendChild(ph);
       el._ph = ph;                    // 供 _applyRot 按需对调宽高（P1-4）
 
@@ -741,28 +746,26 @@
       cap.className = 'tile-cap';
       const nm = document.createElement('span');
       nm.className = 't-name';
-      nm.textContent = meta.name;
       const sz = document.createElement('span');
       sz.className = 't-size';
-      sz.textContent = Util.fmtBytes(meta.size);
       cap.appendChild(nm); cap.appendChild(sz);
       el.appendChild(cap);
+      el._nm = nm;
+      el._sz = sz;
 
-      // 收藏星标：网格里直接点选，无需进入大图（默认仅收藏态常显，其余悬停浮现）
+      // 收藏星标：事件读取 el._item，复用瓦片时无需重新绑事件
       const fav = document.createElement('button');
       fav.type = 'button';
-      fav.className = 'tile-fav' + (State.isFav(meta.id) ? ' is-on' : '');
+      fav.className = 'tile-fav';
       fav.tabIndex = -1;             // 不占用 Tab 序，键盘收藏请在灯箱中用 F
       fav.title = '收藏这张图片';
-      fav.setAttribute('aria-label', '收藏 ' + meta.name);
-      fav.setAttribute('aria-pressed', String(State.isFav(meta.id)));
-      fav.innerHTML = Util.icon(State.isFav(meta.id) ? 'i-star-fill' : 'i-star');
       fav.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();        // 阻止冒泡到 stage（否则会顺带打开灯箱）
-        this._toggleFav(meta);
+        if (el._item) this._toggleFav(el._item);
       });
       el._fav = fav;
+      el._favOn = null;
       el.appendChild(fav);
 
       // 勾选圈：批量选择的入口（悬停/选中时常显；点击只切换选中，不打开大图）
@@ -773,26 +776,96 @@
       chk.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        this.toggle(meta);
+        if (el._item) this.toggle(el._item);
       });
       el.appendChild(chk);
+      el._chk = chk;
 
-      // 删除按钮：仅当该来源具备写能力时出现（拖拽/文件框来源没有写权限 → 不显示）
-      if (this.onDelete && global.Loader.canDelete(meta)) {
+      return el;
+    },
+
+    _createTile(i) {
+      const meta = this.items[i];
+      if (!meta || this.els.has(i)) return;
+      const p = this.positions[i];
+      if (!p) return;
+
+      const el = this._allocTile();
+      const selected = this.sel.has(meta);
+      const canDel = !!(this.onDelete && global.Loader.canDelete(meta));
+      el.className = 'tile' + (this.mode === 'single' ? ' single-tile' : ' g')
+        + (selected ? ' is-sel' : '')
+        + (canDel ? ' has-del' : '')
+        + (meta.bad ? ' err' : '');
+      el.setAttribute('aria-pressed', String(selected));
+      el.setAttribute('aria-label', '查看 ' + meta.name);
+      el._item = meta;
+      el._job = this._token;
+      el._bigTried = false;
+      el._thUpgrading = false;
+      el._thumbCss = 0;
+
+      const ph = el._ph;
+      if (meta.bad) {
+        if (el._img) { el._img.remove(); el._img = null; }
+        if (el._sheen) { el._sheen.remove(); el._sheen = null; }
+        if (!el._errIc) {
+          const ic = document.createElement('span');
+          ic.className = 'tile-err-ic';
+          ic.innerHTML = Util.icon('i-eye');
+          ph.appendChild(ic);
+          el._errIc = ic;
+        }
+      } else {
+        if (el._errIc) { el._errIc.remove(); el._errIc = null; }
+        if (!el._img) {
+          const img = document.createElement('img');
+          img.decoding = 'async';
+          img.draggable = false;
+          el._img = img;
+          ph.appendChild(img);        // img 在前，sheen 在后：利于 CSS 兄弟选择器
+          const sheen = document.createElement('div');
+          sheen.className = 'ph-sheen';
+          el._sheen = sheen;
+          ph.appendChild(sheen);
+        }
+        el._img.alt = meta.name;
+        el._img.classList.remove('ld');
+        el._img.removeAttribute('src');
+      }
+
+      el._nm.textContent = meta.name;
+      el._sz.textContent = Util.fmtBytes(meta.size);
+
+      const isFav = State.isFav(meta.id);
+      const fav = el._fav;
+      if (el._favOn !== isFav) {
+        fav.classList.toggle('is-on', isFav);
+        fav.setAttribute('aria-pressed', String(isFav));
+        fav.innerHTML = Util.icon(isFav ? 'i-star-fill' : 'i-star');
+        el._favOn = isFav;
+      }
+      fav.setAttribute('aria-label', '收藏 ' + meta.name);
+
+      // 删除按钮：按需显示/创建（拖拽/文件框来源无写权限则隐藏）
+      if (canDel && !el._del) {
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'tile-del';
         del.tabIndex = -1;           // 不占用 Tab 序：键盘删除请在灯箱中用 Delete
         del.title = '删除这张图片';
-        del.setAttribute('aria-label', '删除 ' + meta.name);
         del.innerHTML = Util.icon('i-trash');
         del.addEventListener('click', (ev) => {
           ev.preventDefault();
           ev.stopPropagation();      // 阻止冒泡到 stage（否则会顺带打开灯箱）
-          if (this.onDelete) this.onDelete(meta);
+          if (this.onDelete && el._item) this.onDelete(el._item);
         });
+        el._del = del;
         el.appendChild(del);
-        el.classList.add('has-del');   // 让星标左移，避免与删除按钮叠压
+      }
+      if (el._del) {
+        el._del.hidden = !canDel;
+        if (canDel) el._del.setAttribute('aria-label', '删除 ' + meta.name);
       }
 
       this.els.set(i, el);
@@ -814,10 +887,7 @@
       return Math.max(p.w, p.h * Math.max(a, 1 / a));
     },
 
-    async _loadThumb(meta, el, cssW) {
-      if (meta.state === 'error') { this._markErr(el); return; }
-      const token = el._job;
-      const url = await Thumbs.thumbURL(meta, cssW);
+    _applyThumbUrl(meta, el, cssW, url, token) {
       if (el._job !== token || !el.isConnected) return;
       if (!url) { this._tryBigFallback(meta, el); return; } // 缩略管线失败 → 原图兜底
       const img = el._img; if (!img) return;
@@ -835,6 +905,20 @@
         img.classList.add('ld');
         this._noteRatio(meta, img.naturalWidth, img.naturalHeight, false);
       }
+    },
+
+    _loadThumb(meta, el, cssW) {
+      if (meta.state === 'error') { this._markErr(el); return Promise.resolve(); }
+      const token = el._job;
+      // 已在内存 LRU 的缩略图走同步快路径，省去一次异步微任务排队
+      const peek = Thumbs.thumbPeek ? Thumbs.thumbPeek(meta, cssW) : null;
+      if (peek) {
+        this._applyThumbUrl(meta, el, cssW, peek, token);
+        return Promise.resolve();
+      }
+      return Thumbs.thumbURL(meta, cssW).then((url) => {
+        this._applyThumbUrl(meta, el, cssW, url, token);
+      });
     },
 
     _loadBig(meta, el) {
@@ -920,18 +1004,22 @@
       if (!el.isConnected) return;
       el.classList.add('err');
       if (el._img) { el._img.remove(); el._img = null; }
-      if (!el.querySelector('.tile-err-ic')) {
-        const ph = el.querySelector('.tile-ph');
+      if (el._sheen) { el._sheen.remove(); el._sheen = null; }
+      if (!el._errIc && !el.querySelector('.tile-err-ic')) {
+        const ph = el._ph || el.querySelector('.tile-ph');
         if (ph) {
           const ic = document.createElement('span');
           ic.className = 'tile-err-ic';
           ic.innerHTML = Util.icon('i-eye');
           ph.appendChild(ic);
+          el._errIc = ic;
         }
       }
       const meta = el._item;
-      meta.state = 'error';
-      if (!meta._errEmitted) { meta._errEmitted = true; State.bus.emit('item-error', { id: meta.id }); }
+      if (meta) {
+        meta.state = 'error';
+        if (!meta._errEmitted) { meta._errEmitted = true; State.bus.emit('item-error', { id: meta.id }); }
+      }
     },
 
     /** 单列：回到本页第一张（页面切换/筛选变化时对齐） */

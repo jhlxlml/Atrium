@@ -327,6 +327,54 @@ async function testJRawDragBigURL() {
   }
 }
 
+async function testKBigScreenShare() {
+  installEnv();
+  H.loadScript('js/thumb.js');
+  const T = globalThis.Thumbs;
+  const smallMeta = {
+    id: 'small-full-1', name: 'small.jpg', rel: 'small.jpg', ext: 'jpg',
+    size: 500000, lastModified: 1, w: 1200, h: 800,
+    file: { fake: 'smallfile' }, bad: false, state: 'idle',
+  };
+  const rec = await T.screenURL(smallMeta, 1200);
+  A.ok('K1 小图 screenURL 生成 full 记录', !!rec && rec.full === true);
+  A.eq('K2 bigURL(meta, true) 复用 screens full 缓存且不新建 URL', T.bigURL(smallMeta, true), rec.url);
+  A.eq('K2 未重复创建多余 URL', ledger.createdCount, 1);
+
+  T.preloadScreen(smallMeta, 1200, true);
+  await H.tick(50);
+  A.eq('K3 preloadScreen 命中 isWarm 为 false 无 Image 桩时安全不崩', T.isWarm(rec.url), false);
+}
+
+async function testLBgAbortAndPeekBest() {
+  installEnv({ decodeDelay: 35 });
+  H.loadScript('js/thumb.js');
+  const T = globalThis.Thumbs;
+  const bg = meta24('bg-abort-1');
+  const p = T.screenURL(bg, 1000, 3);
+  await H.tick(10);
+  T.cancelPrefetch(false);
+  const res = await p;
+  A.eq('L1 后台 prio=3 在翻页取消后中止编码并返回 null', res, null);
+  A.eq('L1 中止后未写入 screens 缓存', T.screenPeek(bg, 1000), null);
+  A.eq('L1 未泄漏额外 URL', ledger.leaked().length, 0);
+
+  // 若用户正好切到了该图（screenInflight 提权为 prio=0），cancelPrefetch 之后仍应完成
+  const fg = meta24('fg-promote-1');
+  const pBg = T.screenURL(fg, 1000, 3);
+  await H.tick(10);
+  const promoted = T.screenInflight(fg, 1000);
+  T.cancelPrefetch(false);
+  const rFg = await (promoted || pBg);
+  A.ok('L2 screenInflight 提权后不再被 cancelPrefetch 中止', !!rFg && !!T.screenPeek(fg, 1000));
+
+  // thumbPeekBest 不限档位命中已缓存的小缩略图
+  const thUrl = await T.thumbURL(bg, 96, 2);
+  A.ok('L3 生成小档缩略图', !!thUrl);
+  A.eq('L3 thumbPeek(640) 按档位不命中', T.thumbPeek(bg, 640), null);
+  A.eq('L3 thumbPeekBest 可同步命中用于慢图过渡', T.thumbPeekBest(bg), thUrl);
+}
+
 /* ============================================================ */
 (async () => {
   await testA();
@@ -339,5 +387,7 @@ async function testJRawDragBigURL() {
   await testHAlpha();
   await testIExif();
   await testJRawDragBigURL();
+  await testKBigScreenShare();
+  await testLBgAbortAndPeekBest();
   process.exit(A.finish('thumb 缓存层（A/B/C/G/I）') ? 0 : 1);
 })().catch((e) => { console.error(e); process.exit(1); });

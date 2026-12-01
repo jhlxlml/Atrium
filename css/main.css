@@ -239,6 +239,24 @@ body {
   overflow-x: hidden;
 }
 body.lb-open { overflow: hidden; }
+body.lb-open .topbar,
+body.lb-open .sidebar,
+body.lb-open .viewbar,
+body.lb-open .selbar,
+body.lb-open .set-panel,
+body.lb-open .trash-panel {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+body.lb-open .tile .ph-sheen {
+  animation-play-state: paused;
+}
+/* 灯箱淡入完成后隐藏底层工作区与顶栏，防止底层大量元素参与合成拖拽 */
+body.lb-settled .topbar,
+body.lb-settled .workspace,
+body.lb-settled .set-panel {
+  visibility: hidden;
+}
 
 h1, h2, h3, p { margin: 0; }
 h1, h2, h3 { letter-spacing: -.022em; }
@@ -739,9 +757,8 @@ input[type="range"]::-moz-range-thumb {
   position: absolute; top: 8px; right: 8px; z-index: 4;
   width: 28px; height: 28px; padding: 0; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
-  background: rgba(0, 0, 0, .46); color: #fff;
-  border: .5px solid rgba(255, 255, 255, .18);
-  -webkit-backdrop-filter: blur(10px) saturate(160%); backdrop-filter: blur(10px) saturate(160%);
+  background: rgba(0, 0, 0, .58); color: #fff;
+  border: .5px solid rgba(255, 255, 255, .20);
   opacity: 0; transform: scale(.88); pointer-events: none;
   transition: opacity .16s var(--ease), transform .16s var(--ease), background .16s var(--ease);
   cursor: pointer;
@@ -759,9 +776,8 @@ input[type="range"]::-moz-range-thumb {
   position: absolute; top: 8px; right: 8px; z-index: 5;
   width: 28px; height: 28px; padding: 0; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
-  background: rgba(0, 0, 0, .46); color: #fff;
-  border: .5px solid rgba(255, 255, 255, .18);
-  -webkit-backdrop-filter: blur(10px) saturate(160%); backdrop-filter: blur(10px) saturate(160%);
+  background: rgba(0, 0, 0, .58); color: #fff;
+  border: .5px solid rgba(255, 255, 255, .20);
   opacity: 0; transform: scale(.88); pointer-events: none;
   transition: opacity .16s var(--ease), transform .16s var(--ease), background .16s var(--ease), color .16s var(--ease);
   cursor: pointer;
@@ -772,7 +788,7 @@ input[type="range"]::-moz-range-thumb {
 /* 已收藏：常显琥珀星标 */
 .tile .tile-fav.is-on {
   opacity: 1; transform: none; pointer-events: auto;
-  background: rgba(0, 0, 0, .46); border-color: rgba(255, 255, 255, .22); color: var(--favorite);
+  background: rgba(0, 0, 0, .58); border-color: rgba(255, 255, 255, .24); color: var(--favorite);
 }
 .tile .tile-fav.is-on:hover { background: var(--favorite); border-color: transparent; color: #fff; }
 /* 删除按钮与星标同在右上角：有删除按钮时星标左移，避免叠压 */
@@ -787,9 +803,8 @@ input[type="range"]::-moz-range-thumb {
   position: absolute; top: 8px; left: 8px; z-index: 5;
   width: 24px; height: 24px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
-  background: rgba(0, 0, 0, .36); color: #fff;
-  border: 1.5px solid rgba(255, 255, 255, .7);
-  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  background: rgba(0, 0, 0, .48); color: #fff;
+  border: 1.5px solid rgba(255, 255, 255, .74);
   opacity: 0; transform: scale(.86);
   transition: opacity .15s var(--ease), transform .15s var(--ease), background .15s var(--ease);
   cursor: pointer;

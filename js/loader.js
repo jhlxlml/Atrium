@@ -460,17 +460,11 @@
       // EXIF 拍摄时间预载：按 size + lastModified 校验有效性，命中即跳过重复读头
       await this._loadExifFor(all);
       State.bus.emit('index-start', { via });
-      const items = [];
-      const CHUNK = 220;
-      for (let i = 0; i < all.length; i += CHUNK) {
-        items.push(...all.slice(i, i + CHUNK));
-        await new Promise((res) => Util.idle(res, 50));
-        State.bus.emit('index-progress', { done: items.length, total: totalHint || all.length });
-      }
-      State.bus.emit('index-progress', { done: items.length, total: items.length });
-      State.commitSource(folderName, items, dir);
-      State.bus.emit('index-done', { via, folderName, count: items.length });
-      return items.length;
+      // all 已与缓存尺寸/EXIF 一同就绪，直接一次性提交渲染，避免大目录额外插入多次 idle 空转
+      State.bus.emit('index-progress', { done: all.length, total: totalHint || all.length });
+      State.commitSource(folderName, all, dir);
+      State.bus.emit('index-done', { via, folderName, count: all.length });
+      return all.length;
     },
 
     /* ---------- 入口 1：内存 File 列表（仅 ?demo=1 合成样张走这条） ----------

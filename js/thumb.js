@@ -105,9 +105,9 @@
 
   const thumbs = new LRU(THUMB_CAP, disposeURL);   // id -> {url, side}
   const bigs = new LRU(BIG_CAP, disposeURL);       // id -> {url}
-  const screens = new LRU(32, disposeURL);         // id -> {url, side, w, h, tw, th, full}（灯箱的"屏幕尺寸代"）
-  // 预热过的 <img> 引用（覆盖 +1 / +2 / -1 邻近图，防止刚 decode 完就被 GC 回收）
-  const warmImgs = new LRU(8, (im) => { try { if (im) im.src = ''; } catch (e) { /* 忽略 */ } });
+  const screens = new LRU(48, disposeURL);         // id -> {url, side, w, h, tw, th, full}（灯箱的"屏幕尺寸代"）
+  // 预热过的 <img> 引用（覆盖 +1 / +2 / -1 等邻近图，防止刚 decode 完就被 GC 回收）
+  const warmImgs = new LRU(12, (im) => { try { if (im) im.src = ''; } catch (e) { /* 忽略 */ } });
   const pending = new Map();           // id -> Promise<string|null>（缩略图在途）
   /* 屏幕代的在途请求：id -> {side, p}。
      同一张图同尺寸的并发请求必须共用一次解码 —— 否则 ①重复解码抢 CPU；
@@ -121,8 +121,9 @@
   let epoch = 0;
   let prefetchEpoch = 0;
   const bumpEpoch = () => { epoch++; prefetchEpoch++; };
-  /* 「代」的生成串成一条链，一次只跑一个 —— 理由见 preloadScreen 的注释 */
-  let screenChain = Promise.resolve();
+  /* 「代」按近邻/后台两条链串行，避免低优先级 -1/+2 慢图堵死紧邻下一张 +1 */
+  let screenNearChain = Promise.resolve();
+  let screenBgChain = Promise.resolve();
 
   /* ---------- 灯箱的"屏幕尺寸代" ----------
      为什么需要它：灯箱把图片按「自然尺寸 + transform 缩放」显示，一张 6000×4000 的照片
@@ -236,11 +237,13 @@
     const hit = screens.get(meta.id);
     if (screenOk(hit, side)) { stats.screenHits++; return hit; }
 
+    const pVal = (typeof prio === 'number') ? prio : 2;
     /* 在途去重：同一张图已经有请求在路上时，**等它**，不要另起一次解码。
        它可能比这次要的小 —— 那就等它回来再看缓存够不够，不够才继续往上做一代。
        这样同一张图任何时刻最多只有一次解码在跑。 */
     const inflight = screenPending.get(meta.id);
     if (inflight) {
+      if (pVal < inflight.prio) { inflight.prio = pVal; promote(meta.id, pVal); }
       const got = await inflight.p.catch(() => null);
       const h2 = screens.get(meta.id);
       if (screenOk(h2, side)) { stats.screenHits++; return h2; }
@@ -248,21 +251,25 @@
     }
 
     const ep = epoch;
-    const p = screenMake(meta, side, ep, prio);
-    screenPending.set(meta.id, { side, p });
+    const task = { side, prio: pVal, pfEp: prefetchEpoch, p: null };
+    const p = screenMake(meta, side, ep, task);
+    task.p = p;
+    screenPending.set(meta.id, task);
     try { return await p; }
     finally { if (screenPending.get(meta.id) && screenPending.get(meta.id).p === p) screenPending.delete(meta.id); }
   }
 
   /** 真正生成一代（不含去重/缓存判定，那些在 screenURL / commitScreen 里） */
-  async function screenMake(meta, side, ep, prio) {
+  async function screenMake(meta, side, ep, task) {
     const t0 = now();
+    const prio = task ? task.prio : 2;
+    const aborted = () => ep !== epoch || (task && task.prio >= 3 && task.pfEp !== prefetchEpoch);
 
     /* 先确认"是不是动图"。只有 png/webp/gif 需要读文件头（几十 KB，
        且结果缓存在 meta.anim 上），JPEG 之类直接跳过。 */
     if (global.Loader && global.Loader.sniffAnim) {
       try { await global.Loader.sniffAnim(meta); } catch (e) { /* 判不出来就按静态处理 */ }
-      if (ep !== epoch) return null;
+      if (aborted()) { stats.screenDropped++; return null; }
     }
 
     /* 动图 / 矢量：直接给原图（见 noProxy 的注释）。这条也要缓存，
@@ -277,6 +284,7 @@
     let oh = meta.h > 0 ? meta.h : 0;
     if (!ow && global.Loader && global.Loader.imageSize) {
       const sz = await global.Loader.imageSize(meta).catch(() => null);
+      if (aborted()) { stats.screenDropped++; return null; }
       if (sz && sz.w > 0) { ow = sz.w; oh = sz.h; }
       /* imageSize 顺手会把 PNG/WebP 的动画标记写进 meta.anim —— 那时要重新判一次 */
       if (noProxy(meta)) return commitScreen(meta.id, await fullCachedRec(meta, ow, oh, ep), ep);
@@ -287,8 +295,8 @@
       return commitScreen(meta.id, await fullCachedRec(meta, ow, oh, ep), ep);
     }
 
-    const res = await decodeThumb(meta, side, prio);
-    if (ep !== epoch) { stats.screenDropped++; return null; }   // 白做了一次，但绝不能回写
+    const res = await decodeThumb(meta, side, prio, aborted);
+    if (aborted()) { stats.screenDropped++; return null; }   // 已过时或被新翻页替代，立即丢弃
     if (!res || !res.blob) {
       // 降级：拿原图。慢，但保证"一定能显示"
       stats.screenDropped++;
@@ -518,7 +526,7 @@
    * dw/dh = 实际解码输出尺寸；tw/th = 原图真实尺寸（0 = 没探到）。
    * 注意 dw/dh 是缩小后的尺寸，绝不能用它当「原图尺寸」写进尺寸库。
    */
-  async function decodeThumb(meta, side, prio) {
+  async function decodeThumb(meta, side, prio, shouldAbort) {
     /* 排队时间单独量：它衡量的是"调度有没有把人堵在后面"，
        和解码本身快不快是两件事（混在一起就分不清该优化哪一头）。 */
     const tq = now();
@@ -527,6 +535,7 @@
     const t0 = now();
     let readMs = 0, decodeMs = 0, encodeMs = 0;
     try {
+      if (shouldAbort && shouldAbort()) return null;
       stats.decodes++;
       const mime = alphaMime(meta);
       const q = mime === 'image/jpeg' ? 0.85 : mime === 'image/webp' ? 0.88 : undefined;
@@ -537,12 +546,14 @@
       let th = meta.h > 0 ? meta.h : 0;
       if (!tw && global.Loader && global.Loader.imageSize) {
         const sz = await global.Loader.imageSize(meta).catch(() => null);
+        if (shouldAbort && shouldAbort()) return null;
         if (sz && sz.w > 0) { tw = sz.w; th = sz.h; }
       }
 
       const tr = now();
       const src = await blobOf(meta);
       readMs = msSince(tr);
+      if (shouldAbort && shouldAbort()) return null;
 
       /* EXIF 方向：`tw/th` 可能是**文件里存的**宽高，而 Orientation 5..8
          的照片（手机竖拍）显示时宽高互换。createImageBitmap 传了
@@ -589,6 +600,10 @@
         try { bmp = await global.createImageBitmap(src, opt); } catch (e) { bmp = null; }
         decodeMs = msSince(td);
         if (bmp) {
+          if (shouldAbort && shouldAbort()) {
+            if (bmp.close) bmp.close();
+            return null;
+          }
           const dw = bmp.width, dh = bmp.height;
           const c = canvasFor(dw, dh);
           const te = now();
@@ -694,12 +709,16 @@
       }
     },
 
-    /** 原图 URL（Lightbox / 单列大图共用缓存） */
-    bigURL(meta) {
+    /** 原图 URL（Lightbox / 单列大图共用缓存；preferScreen 时复用灯箱屏幕缓存里的 full 记录） */
+    bigURL(meta, preferScreen) {
       if (!meta || meta.bad) return null;
       const hit = bigs.get(meta.id);
       if (hit) return hit.url;
       if (meta.file && global.Util && Util.isRawExt && Util.isRawExt(meta.name)) return null;
+      if (preferScreen) {
+        const scr = screens.get(meta.id);
+        if (scr && scr.full && scr.url) return scr.url;
+      }
       const url = elURL(meta); // File → blob URL；原生条目 → vf:// 磁盘流
       if (!url) return null;
       bigs.set(meta.id, { url });
@@ -756,6 +775,7 @@
       const dpr = Math.min(global.devicePixelRatio || 1, 2);
       const side = screenBucket(Math.max(320, Math.round((cssW || 1200) * dpr)));
       if (inflight.side < side) return null;
+      inflight.prio = 0;
       promote(meta.id, 0);
       return inflight.p;
     },
@@ -778,6 +798,13 @@
       const side = bucketOf(Math.min(MAX_THUMB, Math.max(96, Math.round((cssW || 200) * dpr))));
       const hit = thumbs.get(meta.id);
       return (hit && hit.side >= side) ? hit.url : null;
+    },
+
+    /** 同步取内存缩略图缓存（不限档位，优先用于慢图过渡占位） */
+    thumbPeekBest(meta) {
+      if (!meta || meta.bad) return null;
+      const hit = thumbs.get(meta.id);
+      return (hit && hit.url) ? hit.url : null;
     },
 
     /**
@@ -806,27 +833,34 @@
       const prio = near ? 1 : 3;
       const run = () => {
         if (ep !== epoch || pfEp !== prefetchEpoch) { stats.screenDropped++; return Promise.resolve(null); }
-        screenChain = screenChain.then(() => {
+        const startJob = () => {
           if (ep !== epoch || pfEp !== prefetchEpoch) { stats.screenDropped++; return null; }
           if (!meta || meta.bad) return null;
           return screenURL(meta, cssW, prio).then((rec) => {
             // 对预取到的图片做一次轻量 Image.decode() 预热并保留引用，停顿几秒后切换（含 +1/+2/-1）也能直接命中
             if (ep === epoch && pfEp === prefetchEpoch && rec && rec.url && typeof global.Image === 'function') {
-              try {
-                const im = new global.Image();
-                im.src = rec.url;
-                warmImgs.set(rec.url, im);
-                if (typeof im.decode === 'function') im.decode().catch(() => {});
-              } catch (e) { /* 忽略 */ }
+              if (!warmImgs.get(rec.url)) {
+                try {
+                  const im = new global.Image();
+                  im.src = rec.url;
+                  warmImgs.set(rec.url, im);
+                  if (typeof im.decode === 'function') im.decode().catch(() => {});
+                } catch (e) { /* 忽略 */ }
+              }
             }
             return rec;
           }).catch(() => null);
-        });
-        return screenChain;
+        };
+        if (near) {
+          screenNearChain = screenNearChain.then(startJob);
+          return screenNearChain;
+        }
+        screenBgChain = screenBgChain.then(startJob);
+        return screenBgChain;
       };
-      if (near) setTimeout(run, 16);
+      if (near) setTimeout(run, 4);
       else if (global.requestIdleCallback) {
-        // 先延迟再进 requestIdleCallback，防止空闲回调在 16ms 内抢在 near=true（下一张）之前占住 screenChain
+        // 先延迟再进 requestIdleCallback，防止空闲回调在启动期抢占近邻通道
         setTimeout(() => {
           if (ep !== epoch || pfEp !== prefetchEpoch) { stats.screenDropped++; return; }
           global.requestIdleCallback(run, { timeout: 2000 });
@@ -836,6 +870,9 @@
 
     /** 网格把当前可视区条目 id 报进来 → 解码槽优先服务这些图 */
     setDesired,
+
+    /** 查询某 URL 是否已在 warmImgs 预解码队列中 */
+    isWarm: (url) => !!url && warmImgs.has(url),
 
     /** 性能计数（探针用） */
     stats: () => Object.assign({}, stats, { screensSize: screens.map.size, screensCap: screens.cap }),
