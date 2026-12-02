@@ -419,8 +419,13 @@
         const have = el._thumbCss || 0;
         // 判据用「该瓦片真正需要的宽度」而不是 p.w：紧凑网格下两者不等
         // （方形裁切要按长宽比放大长边），用 p.w 会永远判定为"已够清晰"。
+        // 只要目标尺寸跨入了更高的缩略图档位（内存缓存不再覆盖 need），就应升级，
+        // 否则旧小档留进 IndexedDB，二次打开按真实宽高比直接请求大档时会误判为未命中。
         const need = this._thumbCssW(meta, p);
-        if (need > have * 1.2 + 30 && !el._thUpgrading) {
+        const wantUp = need > have && ((typeof Thumbs !== 'undefined' && Thumbs.thumbPeek)
+          ? !Thumbs.thumbPeek(meta, need)
+          : need > have * 1.2 + 30);
+        if (wantUp && !el._thUpgrading) {
           el._thUpgrading = true;
           this._loadThumb(meta, el, need).then(() => { el._thUpgrading = false; }).catch(() => { el._thUpgrading = false; });
         }

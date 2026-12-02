@@ -99,9 +99,10 @@
       }
     },
 
-    /** 动态选项的依据：当前已加载的来源列表。变了就得重建面板 */
+    /** 动态选项的依据：当前已加载的来源列表与开关面板显隐态。变了就得重建面板 */
     _sig() {
-      return (State.sources || []).map((s) => s.id + ':' + s.name).join('|');
+      const f = State.settings.showFrame ? '1' : '0';
+      return f + '|' + (State.sources || []).map((s) => s.id + ':' + s.name).join('|');
     },
 
     /** 贴按钮右下角放置；下方空间不足翻到上方；四边留 12px；顶部不越过顶栏 */

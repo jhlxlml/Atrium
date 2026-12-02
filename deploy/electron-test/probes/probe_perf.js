@@ -186,8 +186,12 @@ app.whenReady().then(async () => {
     // 全部出图
     const allOk = await waitFor(`() => { const n = document.querySelectorAll('.tile').length; return n > 0 && document.querySelectorAll('.tile img.ld').length >= n; }`, 40000, 40);
     await exec(`(() => { window.__t.all = performance.now(); return true; })()`);
+    // 等首开竖图 _requestRatioLayout（120ms 防抖）+ 升级解码完成，再一次性 flush 落盘，
+    // 避免升级后的大图块还留在 400ms 写入队列里就被 reload() 清掉。
+    await wait(220);
+    await waitFor(`() => !window.Grid || !window.Grid.els || ![...window.Grid.els.values()].some((e) => e._thUpgrading)`, 5000, 40);
     await exec(`(() => window.Loader.thumbCache.flush())()`).catch(() => { });
-    await wait(600);
+    await wait(250);
     return await exec(`(async () => {
       const S = window.State, T = window.Thumbs, U = window.Util;
       const st = T.stats(), tc = await window.Loader.thumbCache.stats();
